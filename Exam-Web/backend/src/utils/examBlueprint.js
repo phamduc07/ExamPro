@@ -56,69 +56,79 @@ export function parseAttemptBlueprint(rawBlueprint) {
 }
 
 export async function generateAttemptBlueprint(dbClient, exam, fallbackLinkedQuestions = []) {
-  let easyTarget = Math.max(0, Number(exam.easy_count) || 0);
-  let mediumTarget = Math.max(0, Number(exam.medium_count) || 0);
-  let hardTarget = Math.max(0, Number(exam.hard_count) || 0);
-
-  if (easyTarget + mediumTarget + hardTarget === 0 && fallbackLinkedQuestions.length > 0) {
-    for (const q of fallbackLinkedQuestions) {
-      if (q.difficulty === "EASY") easyTarget++;
-      else if (q.difficulty === "HARD") hardTarget++;
-      else mediumTarget++;
-    }
-  }
-
-  const [bankRows] = await dbClient.query(
-    "SELECT id, difficulty FROM questions WHERE subject_id = ?",
-    [Number(exam.subject_id)]
-  );
-
-  const easyPool = cryptoShuffle(bankRows.filter((q) => q.difficulty === "EASY"));
-  const mediumPool = cryptoShuffle(
-    bankRows.filter((q) => (q.difficulty || "MEDIUM") === "MEDIUM")
-  );
-  const hardPool = cryptoShuffle(bankRows.filter((q) => q.difficulty === "HARD"));
-
-  const chosenMap = new Map();
-  for (const q of easyPool.slice(0, easyTarget)) {
-    chosenMap.set(Number(q.id), q);
-  }
-  for (const q of mediumPool.slice(0, mediumTarget)) {
-    chosenMap.set(Number(q.id), q);
-  }
-  for (const q of hardPool.slice(0, hardTarget)) {
-    chosenMap.set(Number(q.id), q);
-  }
-
+  const easyTarget = Math.max(0, Number(exam.easy_count) || 0);
+  const mediumTarget = Math.max(0, Number(exam.medium_count) || 0);
+  const hardTarget = Math.max(0, Number(exam.hard_count) || 0);
   const expectedTotal = easyTarget + mediumTarget + hardTarget;
-  if (chosenMap.size < expectedTotal) {
-    const fallbackCandidates = cryptoShuffle([
-      ...fallbackLinkedQuestions,
-      ...bankRows,
-    ]);
-    for (const q of fallbackCandidates) {
-      if (chosenMap.size >= expectedTotal) break;
-      const qId = Number(q.id);
-      if (qId > 0 && !chosenMap.has(qId)) {
-        chosenMap.set(qId, q);
-      }
-    }
-  }
 
-  if (chosenMap.size === 0 && fallbackLinkedQuestions.length > 0) {
-    for (const q of fallbackLinkedQuestions) {
+  const shouldShuffleQuestions =
+    exam.shuffle_questions === undefined ? true : Boolean(Number(exam.shuffle_questions));
+  const shouldShuffleOptions =
+    exam.shuffle_options === undefined ? true : Boolean(Number(exam.shuffle_options));
+
+  let selectedQuestions = [];
+
+  if (expectedTotal === 0 && fallbackLinkedQuestions.length > 0) {
+    selectedQuestions = [...fallbackLinkedQuestions].sort(
+      (a, b) =>
+        (Number(a.order_index) || 0) - (Number(b.order_index) || 0) ||
+        Number(a.id) - Number(b.id)
+    );
+  } else {
+    const [bankRows] = await dbClient.query(
+      "SELECT id, difficulty FROM questions WHERE subject_id = ?",
+      [Number(exam.subject_id)]
+    );
+
+    const easyPool = cryptoShuffle(bankRows.filter((q) => q.difficulty === "EASY"));
+    const mediumPool = cryptoShuffle(
+      bankRows.filter((q) => (q.difficulty || "MEDIUM") === "MEDIUM")
+    );
+    const hardPool = cryptoShuffle(bankRows.filter((q) => q.difficulty === "HARD"));
+
+    const chosenMap = new Map();
+    for (const q of easyPool.slice(0, easyTarget)) {
       chosenMap.set(Number(q.id), q);
     }
+    for (const q of mediumPool.slice(0, mediumTarget)) {
+      chosenMap.set(Number(q.id), q);
+    }
+    for (const q of hardPool.slice(0, hardTarget)) {
+      chosenMap.set(Number(q.id), q);
+    }
+
+    if (chosenMap.size < expectedTotal) {
+      const fallbackCandidates = cryptoShuffle([
+        ...fallbackLinkedQuestions,
+        ...bankRows,
+      ]);
+      for (const q of fallbackCandidates) {
+        if (chosenMap.size >= expectedTotal) break;
+        const qId = Number(q.id);
+        if (qId > 0 && !chosenMap.has(qId)) {
+          chosenMap.set(qId, q);
+        }
+      }
+    }
+
+    if (chosenMap.size === 0 && fallbackLinkedQuestions.length > 0) {
+      for (const q of fallbackLinkedQuestions) {
+        chosenMap.set(Number(q.id), q);
+      }
+    }
+
+    selectedQuestions = Array.from(chosenMap.values());
   }
 
-  const shouldShuffleQuestions = exam.shuffle_questions === undefined ? true : true;
   const orderedQuestions = shouldShuffleQuestions
-    ? cryptoShuffle(Array.from(chosenMap.values()))
-    : Array.from(chosenMap.values());
+    ? cryptoShuffle(selectedQuestions)
+    : selectedQuestions;
 
   const items = orderedQuestions.map((q) => ({
     questionId: Number(q.id),
-    optionOrder: cryptoShuffle(DISPLAY_OPTION_KEYS),
+    optionOrder: shouldShuffleOptions
+      ? cryptoShuffle(DISPLAY_OPTION_KEYS)
+      : [...DISPLAY_OPTION_KEYS],
   }));
 
   return {

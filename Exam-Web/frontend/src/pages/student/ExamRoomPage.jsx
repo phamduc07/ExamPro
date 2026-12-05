@@ -178,11 +178,28 @@ export default function ExamRoomPage() {
       })
       .catch((err) => {
         if (cancelled) return;
+        const errData = err.response?.data;
+        if (errData?.autoSubmitted) {
+          latestAnswersRef.current = {};
+          resetExamSession();
+          if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+          }
+          showToast(
+            errData.message || "Lượt làm bài trước đã được hệ thống tự động nộp.",
+            "warning"
+          );
+          const autoSubId = errData.data?.submissionId;
+          navigate(autoSubId ? `/results/${autoSubId}` : "/my-results", {
+            replace: true,
+          });
+          return;
+        }
         showToast(
-          err.response?.data?.message || "Không thể tải thông tin đề thi.",
+          errData?.message || "Không thể tải thông tin đề thi.",
           "error"
         );
-        navigate(err.response?.data?.isSuspended ? "/my-results" : "/");
+        navigate(errData?.isSuspended ? "/my-results" : "/");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -191,7 +208,7 @@ export default function ExamRoomPage() {
     return () => {
       cancelled = true;
     };
-  }, [id, user?.id, checklistVerified, navigate, showToast]);
+  }, [id, user?.id, checklistVerified, navigate, resetExamSession, showToast]);
 
   useEffect(() => {
     if (!user?.id || !checklistVerified) return;
@@ -223,11 +240,28 @@ export default function ExamRoomPage() {
       })
       .catch((err) => {
         if (cancelled) return;
+        const errData = err.response?.data;
+        if (errData?.autoSubmitted) {
+          latestAnswersRef.current = {};
+          resetExamSession();
+          if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+          }
+          showToast(
+            errData.message || "Lượt làm bài trước đã được hệ thống tự động nộp.",
+            "warning"
+          );
+          const autoSubId = errData.data?.submissionId;
+          navigate(autoSubId ? `/results/${autoSubId}` : "/my-results", {
+            replace: true,
+          });
+          return;
+        }
         showToast(
-          err.response?.data?.message || err.message || "Không thể vào phòng thi.",
+          errData?.message || err.message || "Không thể vào phòng thi.",
           "error"
         );
-        navigate(err.response?.data?.isSuspended ? "/my-results" : "/");
+        navigate(errData?.isSuspended ? "/my-results" : "/");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -243,6 +277,7 @@ export default function ExamRoomPage() {
     navigate,
     startExamSession,
     setTabSwitchCount,
+    resetExamSession,
     showToast,
   ]);
 

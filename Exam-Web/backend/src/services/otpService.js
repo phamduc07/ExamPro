@@ -9,6 +9,7 @@ import {
 } from "../utils/mailer.js";
 
 export const OTP_EXPIRE_MINUTES = 1;
+export const ADMIN_CHALLENGE_EXPIRE_MINUTES = 5;
 export const OTP_COOLDOWN_SECONDS = 60;
 export const OTP_MAX_ATTEMPTS = 5;
 export const DEMO_SUPER_ADMIN_OTP = "999999";
@@ -37,7 +38,7 @@ export function signAdminOtpChallengeToken(user) {
       purpose: "ADMIN_LOGIN_OTP",
     },
     process.env.JWT_SECRET,
-    { expiresIn: `${OTP_EXPIRE_MINUTES}m` }
+    { expiresIn: `${ADMIN_CHALLENGE_EXPIRE_MINUTES}m` }
   );
 }
 

@@ -212,7 +212,11 @@ export default function AdminExamMonitor() {
       const targetName = suspendTarget.fullName;
       setSuspendTarget(null);
       showToast(`Đã đình chỉ bài thi (0đ) của sinh viên "${targetName}".`, "warning");
-      await Promise.all([openLeaderboardModal(targetExamId), loadOverview()]);
+      const tasks = [loadOverview()];
+      if (selectedExamId && Number(selectedExamId) === Number(targetExamId)) {
+        tasks.push(refreshOpenModalSilently(targetExamId));
+      }
+      await Promise.all(tasks);
     } catch (err) {
       showToast(err.response?.data?.message || "Không thể đình chỉ bài thi.", "error");
     } finally {
@@ -237,7 +241,11 @@ export default function AdminExamMonitor() {
       const targetName = reopenTarget.fullName;
       setReopenTarget(null);
       showToast(`Đã gỡ vi phạm và mở lại lượt thi cho sinh viên "${targetName}".`, "success");
-      await Promise.all([openLeaderboardModal(targetExamId), loadOverview()]);
+      const tasks = [loadOverview()];
+      if (selectedExamId && Number(selectedExamId) === Number(targetExamId)) {
+        tasks.push(refreshOpenModalSilently(targetExamId));
+      }
+      await Promise.all(tasks);
     } catch (err) {
       showToast(err.response?.data?.message || "Không thể mở lại lượt thi.", "error");
     } finally {

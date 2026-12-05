@@ -820,29 +820,6 @@ async function ensureSchemaColumns() {
      SET sub.tab_switch_count = 0
      WHERE e.anti_cheat = 0 AND sub.tab_switch_count > 0`
   );
-  await pool.query(
-    `UPDATE exams e
-     SET
-       e.easy_count = (
-         SELECT COUNT(*)
-         FROM exam_questions eq
-         INNER JOIN questions q ON eq.question_id = q.id
-         WHERE eq.exam_id = e.id AND q.difficulty = 'EASY'
-       ),
-       e.medium_count = (
-         SELECT COUNT(*)
-         FROM exam_questions eq
-         INNER JOIN questions q ON eq.question_id = q.id
-         WHERE eq.exam_id = e.id AND (q.difficulty = 'MEDIUM' OR q.difficulty IS NULL)
-       ),
-       e.hard_count = (
-         SELECT COUNT(*)
-         FROM exam_questions eq
-         INNER JOIN questions q ON eq.question_id = q.id
-         WHERE eq.exam_id = e.id AND q.difficulty = 'HARD'
-       )
-     WHERE e.easy_count = 0 AND e.medium_count = 0 AND e.hard_count = 0`
-  );
 }
 
 async function syncExclusiveAdmin(adminEmail, adminPassword) {

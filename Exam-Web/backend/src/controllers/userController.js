@@ -7,6 +7,7 @@ import {
   invalidateTokenVersionCache,
   clearAuthCookie,
 } from "../middlewares/authMiddleware.js";
+import { disconnectReplacedUserSockets } from "../socket/proctorSocket.js";
 import { sendNewAdminCredentialsEmail, sendPromoteAdminEmail } from "../utils/mailer.js";
 import { parsePtitEmail, KY_THUAT_MAJORS, KINH_TE_MAJORS } from "../utils/ptitHelper.js";
 
@@ -363,6 +364,7 @@ export async function deleteAdmin(req, res, next) {
     await pool.query("DELETE FROM login_otps WHERE user_id = ?", [targetId]);
     await pool.query("DELETE FROM users WHERE id = ? AND role IN ('TEACHER', 'ADMIN') AND is_super_admin = 0", [targetId]);
     invalidateTokenVersionCache(targetId);
+    disconnectReplacedUserSockets(targetId, null);
 
     await pool.query(
       `INSERT INTO admin_logs (admin_id, admin_name, action_type, exam_title, subject_code, details)
@@ -482,6 +484,7 @@ export async function revokeAdmin(req, res, next) {
       [preservedStudentCode, preservedMajorGroup, targetId]
     );
     invalidateTokenVersionCache(targetId);
+    disconnectReplacedUserSockets(targetId, null);
 
     await pool.query(
       `INSERT INTO admin_logs (admin_id, admin_name, action_type, exam_title, subject_code, details)

@@ -317,7 +317,7 @@ export async function getExamById(req, res, next) {
           );
           const recordedTimeSpent = Math.min(maxDurationSec, elapsedSec || maxDurationSec);
 
-          await pool.query(
+          const [autoSubRes] = await pool.query(
             `INSERT INTO submissions
               (exam_id, student_id, score, correct_count, total_questions, time_spent_seconds, started_at, tab_switch_count, unfocused_seconds, answers_json, attempt_blueprint_json)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -336,9 +336,24 @@ export async function getExamById(req, res, next) {
             ]
           );
           await pool.query(
-            "UPDATE exam_attempts SET status = 'COMPLETED' WHERE exam_id = ? AND user_id = ?",
+            "UPDATE exam_attempts SET status = 'COMPLETED', is_unfocused = 0 WHERE exam_id = ? AND user_id = ?",
             [id, req.user.id]
           );
+          emitProctorStudentState(id, req.user.id);
+          return res.status(409).json({
+            success: false,
+            autoSubmitted: true,
+            isExpired: exceededTime,
+            message: exceededViolation
+              ? "Lượt làm bài trước của bạn đã vượt quá giới hạn vi phạm và được hệ thống tự động thu bài, chấm điểm."
+              : "Lượt làm bài trước của bạn đã hết thời gian quy định và được hệ thống tự động thu bài, chấm điểm theo đáp án lưu gần nhất.",
+            data: {
+              submissionId: autoSubRes.insertId,
+              score: autoScore,
+              correctCount,
+              totalQuestions: totalQ,
+            },
+          });
         }
       }
 
@@ -790,15 +805,10 @@ async function saveExam(req, res, next, isUpdate) {
           { statusCode: 400 }
         );
       }
-      if (!hasExplicitMatrix || finalEasyCount + finalMediumCount + finalHardCount === 0) {
+      if (!hasExplicitMatrix) {
         finalEasyCount = 0;
         finalMediumCount = 0;
         finalHardCount = 0;
-        for (const q of selectedRows) {
-          if (q.difficulty === "EASY") finalEasyCount++;
-          else if (q.difficulty === "HARD") finalHardCount++;
-          else finalMediumCount++;
-        }
       }
     }
 
@@ -887,16 +897,22 @@ async function saveExam(req, res, next, isUpdate) {
         [examId, Number(questionId), index + 1]
       );
     }
+    const matrixConfiguredCount =
+      finalEasyCount + finalMediumCount + finalHardCount;
     const totalConfiguredCount =
-      finalEasyCount + finalMediumCount + finalHardCount || resolvedQuestionIds.length;
+      matrixConfiguredCount || resolvedQuestionIds.length;
+    const detailSummary =
+      matrixConfiguredCount > 0
+        ? `${totalConfiguredCount} câu (${finalEasyCount} Dễ / ${finalMediumCount} TB / ${finalHardCount} Khó, ${finalDuration} phút)`
+        : `${totalConfiguredCount} câu hỏi chỉ định (${finalDuration} phút)`;
     await logAdminAction(connection, {
       user: req.user,
       actionType: isUpdate ? "UPDATE_EXAM" : "CREATE_EXAM",
       examTitle: title.trim(),
       subjectCode,
       details: isUpdate
-        ? `Cập nhật đề thi (${totalConfiguredCount} câu: ${finalEasyCount} Dễ / ${finalMediumCount} TB / ${finalHardCount} Khó, ${Number(durationMinutes)} phút)`
-        : `Thêm đề mới gồm ${totalConfiguredCount} câu (${finalEasyCount} Dễ / ${finalMediumCount} TB / ${finalHardCount} Khó, ${Number(durationMinutes)} phút)`,
+        ? `Cập nhật đề thi (${detailSummary})`
+        : `Thêm đề mới gồm ${detailSummary}`,
     });
     await connection.commit();
     return res.status(isUpdate ? 200 : 201).json({

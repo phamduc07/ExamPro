@@ -259,27 +259,47 @@ function StudentHomePage() {
 
                   {!isCollapsed && (
                     <div className="exam-cards-grid" style={{ padding: "16px" }}>
-                      {group.items.map((exam) => (
+                      {group.items.map((exam) => {
+                        const nowMs = Date.now();
+                        const openAtMs = exam.open_at ? Date.parse(exam.open_at) : NaN;
+                        const closeAtMs = exam.close_at ? Date.parse(exam.close_at) : NaN;
+                        const isNotOpenYet = Number.isFinite(openAtMs) && nowMs < openAtMs;
+                        const isClosed = Number.isFinite(closeAtMs) && nowMs > closeAtMs;
+
+                        return (
                         <article key={exam.id} className="exam-card">
                           <div className="exam-card-top">
                             <span className="subject-badge">
                               {exam.subject_code} • {exam.subject_name}
                             </span>
-                            <span
-                              className={`major-group-badge ${
-                                exam.major_group === "KY_THUAT"
-                                  ? "tech"
+                            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+                              <span
+                                className={`tab-switch-badge ${
+                                  isClosed ? "danger" : isNotOpenYet ? "warn" : "safe"
+                                }`}
+                              >
+                                {isClosed
+                                  ? "🔒 Đã đóng"
+                                  : isNotOpenYet
+                                  ? "⏳ Chưa mở"
+                                  : "🟢 Đang mở"}
+                              </span>
+                              <span
+                                className={`major-group-badge ${
+                                  exam.major_group === "KY_THUAT"
+                                    ? "tech"
+                                    : exam.major_group === "KINH_TE"
+                                    ? "econ"
+                                    : "all"
+                                }`}
+                              >
+                                {exam.major_group === "KY_THUAT"
+                                  ? "⚙️ Khối Kỹ thuật"
                                   : exam.major_group === "KINH_TE"
-                                  ? "econ"
-                                  : "all"
-                              }`}
-                            >
-                              {exam.major_group === "KY_THUAT"
-                                ? "⚙️ Khối Kỹ thuật"
-                                : exam.major_group === "KINH_TE"
-                                ? "📈 Khối Kinh tế"
-                                : "🌐 Đề chung"}
-                            </span>
+                                  ? "📈 Khối Kinh tế"
+                                  : "🌐 Đề chung"}
+                              </span>
+                            </div>
                           </div>
 
                           <h3 className="exam-card-title">{exam.title}</h3>
@@ -289,6 +309,13 @@ function StudentHomePage() {
                                 📅 {exam.exam_session}
                                 {exam.exam_shift ? ` - ${exam.exam_shift}` : ""}
                               </span>
+                            </div>
+                          )}
+                          {(isNotOpenYet || isClosed) && (
+                            <div className="sub-text" style={{ marginBottom: "8px" }}>
+                              {isNotOpenYet
+                                ? `⏰ Mở lúc: ${new Date(openAtMs).toLocaleString("vi-VN")}`
+                                : `⏰ Đã đóng lúc: ${new Date(closeAtMs).toLocaleString("vi-VN")}`}
                             </div>
                           )}
                           <p className="exam-card-desc">
@@ -337,12 +364,43 @@ function StudentHomePage() {
                           </div>
 
                           <div className="exam-card-footer">
-                            <Link to={`/exams/${exam.id}`} className="btn-enter-exam">
-                              Chi tiết & Vào thi →
-                            </Link>
+                            {isNotOpenYet ? (
+                              <button
+                                type="button"
+                                className="btn-enter-exam"
+                                disabled
+                                style={{
+                                  width: "100%",
+                                  border: "none",
+                                  opacity: 0.65,
+                                  cursor: "not-allowed",
+                                }}
+                              >
+                                ⏳ Chưa đến giờ mở đề
+                              </button>
+                            ) : isClosed ? (
+                              <button
+                                type="button"
+                                className="btn-enter-exam"
+                                disabled
+                                style={{
+                                  width: "100%",
+                                  border: "none",
+                                  opacity: 0.65,
+                                  cursor: "not-allowed",
+                                }}
+                              >
+                                🔒 Đề thi đã đóng
+                              </button>
+                            ) : (
+                              <Link to={`/exams/${exam.id}`} className="btn-enter-exam">
+                                Chi tiết & Vào thi →
+                              </Link>
+                            )}
                           </div>
                         </article>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

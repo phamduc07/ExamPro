@@ -597,9 +597,6 @@ export default function ExamManagerPage() {
 
     const payload = {
       ...form,
-      easyCount: selectedDifficultyMatrix.easy,
-      mediumCount: selectedDifficultyMatrix.medium,
-      hardCount: selectedDifficultyMatrix.hard,
       sessionMode: editingId ? "FREE" : sessionMode,
       examSession: !editingId && sessionMode === "FREE" ? "" : form.examSession,
       examShift: !editingId && sessionMode === "FREE" ? "" : form.examShift,

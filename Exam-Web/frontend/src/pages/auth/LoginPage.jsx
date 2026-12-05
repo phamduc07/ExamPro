@@ -393,11 +393,37 @@ export default function LoginPage() {
         <div className="auth-card">
           <div className="auth-card-header">
             <span className="section-badge">
-              {otpChallenge ? "BẢO MẬT QUẢN TRỊ VIÊN (2FA)" : "CHÀO MỪNG TRỞ LẠI"}
+              {approvalPending
+                ? "PHÊ DUYỆT QUẢN TRỊ VIÊN"
+                : forceChangeChallenge
+                ? "BẢO MẬT LẦN ĐĂNG NHẬP ĐẦU"
+                : forgotStep > 0
+                ? "KHÔI PHỤC TÀI KHOẢN"
+                : otpChallenge
+                ? "BẢO MẬT QUẢN TRỊ VIÊN (2FA)"
+                : "CHÀO MỪNG TRỞ LẠI"}
             </span>
-            <h2>{otpChallenge ? "Xác thực OTP Admin" : "Đăng nhập tài khoản"}</h2>
+            <h2>
+              {approvalPending
+                ? "Chờ Super Admin phê duyệt"
+                : forceChangeChallenge
+                ? "Đổi mật khẩu lần đầu"
+                : forgotStep > 0
+                ? "Khôi phục mật khẩu"
+                : otpChallenge
+                ? "Xác thực OTP Admin"
+                : "Đăng nhập tài khoản"}
+            </h2>
             <p>
-              {otpChallenge
+              {approvalPending
+                ? "Tài khoản Admin mới cần được Super Admin chấp thuận cho lần đăng nhập đầu tiên."
+                : forceChangeChallenge
+                ? "Vui lòng đặt mật khẩu cá nhân mới trước khi truy cập vào hệ thống."
+                : forgotStep === 1
+                ? "Nhập địa chỉ email tài khoản để nhận mã OTP đặt lại mật khẩu."
+                : forgotStep === 2
+                ? "Nhập mã OTP 6 chữ số đã gửi về email và đặt mật khẩu mới."
+                : otpChallenge
                 ? "Nhập mã OTP 6 chữ số vừa được gửi về Gmail quản trị để hoàn tất đăng nhập."
                 : "Sử dụng tài khoản của bạn để tiếp tục vào hệ thống"}
             </p>

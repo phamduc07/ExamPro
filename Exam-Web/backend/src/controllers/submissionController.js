@@ -1046,7 +1046,7 @@ export async function deleteSubmission(req, res, next) {
              attempt_blueprint_json = NULL,
              last_violation_at = NULL,
              last_violation_reason = NULL
-         WHERE exam_id = ? AND user_id = ?`,
+         WHERE exam_id = ? AND user_id = ? AND status = 'COMPLETED'`,
         [info.exam_id, info.student_id]
       );
 
@@ -1167,7 +1167,7 @@ export async function suspendSubmission(req, res, next) {
     if (existingSub.length > 0) {
       await connection.query(
         `UPDATE submissions
-         SET score = 0, correct_count = 0, is_suspended = 1, suspend_reason = ?, submitted_at = ?
+         SET score = 0, correct_count = 0, is_suspended = 1, suspend_reason = ?, submitted_at = COALESCE(submitted_at, ?)
          WHERE id = ?`,
         [cleanReason, new Date(), existingSub[0].id]
       );
