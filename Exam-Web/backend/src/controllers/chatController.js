@@ -42,8 +42,12 @@ export async function chat(req, res) {
 
     if (!response.ok) {
       const details = await response.json().catch(() => ({}));
+      const providerStatus = details.error?.status || "";
+      const providerMessage = details.error?.message || "";
+      console.error(`[Chat AI] Gemini HTTP ${response.status} (model=${model}): ${providerStatus} ${providerMessage}`.trim());
       const invalidKey = details.error?.details?.some((detail) =>
         ["API_KEY_INVALID", "API_KEY_EXPIRED"].includes(detail.reason));
+      const unsupportedLocation = providerMessage.toLowerCase().includes("location is not supported");
       const errors = {
         400: "Yêu cầu Gemini chưa hợp lệ. Hãy kiểm tra GEMINI_MODEL và cấu hình project trong Google AI Studio.",
         401: "API key Gemini không hợp lệ. Hãy kiểm tra GEMINI_API_KEY trong backend/.env.",
@@ -55,7 +59,11 @@ export async function chat(req, res) {
       };
       return res.status(response.status === 429 ? 429 : 502).json({
         success: false,
-        message: invalidKey ? errors[401] : errors[response.status] || "Dịch vụ Gemini đang gặp sự cố. Vui lòng thử lại sau.",
+        message: invalidKey
+          ? errors[401]
+          : unsupportedLocation
+            ? "Vùng máy chủ (region) hiện tại không được Gemini API hỗ trợ. Hãy chuyển server sang region US (Oregon) hoặc dùng proxy hỗ trợ."
+            : errors[response.status] || "Dịch vụ Gemini đang gặp sự cố. Vui lòng thử lại sau.",
       });
     }
 
