@@ -17,6 +17,30 @@ import { isId } from "../utils/validation.js";
 
 let ioInstance = null;
 
+const SOCKET_FOCUS_LIMIT = { maxEvents: 20, windowMs: 10_000 };
+const SOCKET_VIOLATION_LIMIT = { maxEvents: 10, windowMs: 10_000 };
+const socketEventBuckets = new Map();
+
+function checkSocketEventRateLimit(bucketKey, { maxEvents, windowMs }) {
+  const now = Date.now();
+  const timestamps = socketEventBuckets.get(bucketKey) || [];
+  const valid = timestamps.filter((ts) => now - ts < windowMs);
+  if (valid.length >= maxEvents) {
+    socketEventBuckets.set(bucketKey, valid);
+    return false;
+  }
+  valid.push(now);
+  socketEventBuckets.set(bucketKey, valid);
+  if (socketEventBuckets.size > 2000) {
+    for (const [k, list] of socketEventBuckets.entries()) {
+      if (!list.length || now - list[list.length - 1] >= windowMs) {
+        socketEventBuckets.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
 function isProctorRole(role) {
   return ["TEACHER", "ADMIN", "SUPER_ADMIN"].includes(role);
 }
@@ -311,6 +335,10 @@ export function attachProctorSocketServer(httpServer, allowedOriginsSet) {
 
     socket.on("student:focus_change", async (payload) => {
       try {
+        const focusBucketKey = `focus:${user.id}:${socket.id}`;
+        if (!checkSocketEventRateLimit(focusBucketKey, SOCKET_FOCUS_LIMIT)) {
+          return;
+        }
         const examId = Number(payload?.examId || socket.data.activeExamId);
         if (!isId(examId)) return;
         const isFocused = Boolean(payload?.isFocused);
@@ -331,6 +359,17 @@ export function attachProctorSocketServer(httpServer, allowedOriginsSet) {
 
     socket.on("student:violation", async (payload, ack) => {
       try {
+        const violationBucketKey = `violation:${user.id}:${socket.id}`;
+        if (!checkSocketEventRateLimit(violationBucketKey, SOCKET_VIOLATION_LIMIT)) {
+          if (typeof ack === "function") {
+            ack({
+              success: false,
+              rateLimited: true,
+              message: "Tần suất gửi sự kiện vi phạm vượt giới hạn tạm thời.",
+            });
+          }
+          return;
+        }
         const examId = Number(payload?.examId || socket.data.activeExamId);
         if (!isId(examId)) {
           if (typeof ack === "function") ack({ success: false });
@@ -392,6 +431,11 @@ export function attachProctorSocketServer(httpServer, allowedOriginsSet) {
       } catch {
         return;
       }
+    });
+
+    socket.on("disconnect", () => {
+      socketEventBuckets.delete(`focus:${user.id}:${socket.id}`);
+      socketEventBuckets.delete(`violation:${user.id}:${socket.id}`);
     });
   });
 

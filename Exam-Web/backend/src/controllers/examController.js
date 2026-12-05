@@ -58,6 +58,225 @@ function parseSafeDraftAnswers(rawDraft, validQuestionIdSet = null) {
   return clean;
 }
 
+function resolveExamQuestionCount(exam, linkedQuestionCount = 0) {
+  const linked = Number(linkedQuestionCount) || 0;
+  if (linked > 0) return linked;
+  return (
+    (Number(exam.easy_count) || 0) +
+    (Number(exam.medium_count) || 0) +
+    (Number(exam.hard_count) || 0)
+  );
+}
+
+async function loadExamQuestionIdsMap(dbClient, examIds) {
+  const map = new Map();
+  const validIds = Array.from(new Set((examIds || []).map(Number).filter(Boolean)));
+  if (!validIds.length) return map;
+  const [eqRows] = await dbClient.query(
+    `SELECT exam_id, question_id
+     FROM exam_questions
+     WHERE exam_id IN (?)
+     ORDER BY exam_id ASC, order_index ASC, id ASC`,
+    [validIds]
+  );
+  for (const row of eqRows) {
+    const eId = Number(row.exam_id);
+    if (!map.has(eId)) map.set(eId, []);
+    map.get(eId).push(Number(row.question_id));
+  }
+  return map;
+}
+
+async function autoFinalizeAttemptInTransaction({
+  exam,
+  userId,
+  isAntiCheatExam,
+}) {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [lockedRows] = await connection.query(
+      `SELECT
+         started_at,
+         TIMESTAMPDIFF(SECOND, started_at, NOW()) AS elapsed_seconds,
+         status,
+         is_suspended,
+         tab_switch_count,
+         unfocused_seconds,
+         draft_answers_json,
+         attempt_blueprint_json
+       FROM exam_attempts
+       WHERE exam_id = ? AND user_id = ?
+       FOR UPDATE`,
+      [Number(exam.id), Number(userId)]
+    );
+
+    if (!lockedRows.length) {
+      await connection.rollback();
+      return null;
+    }
+
+    const attempt = lockedRows[0];
+    if (Number(attempt.is_suspended) === 1) {
+      await connection.rollback();
+      return null;
+    }
+
+    if (attempt.status !== "IN_PROGRESS") {
+      const [existingSubs] = await connection.query(
+        `SELECT id, score, correct_count, total_questions
+         FROM submissions
+         WHERE exam_id = ? AND student_id = ?
+         ORDER BY id DESC
+         LIMIT 1`,
+        [Number(exam.id), Number(userId)]
+      );
+      await connection.rollback();
+      if (existingSubs.length > 0) {
+        return {
+          alreadyFinalized: true,
+          submissionId: existingSubs[0].id,
+          score: Number(existingSubs[0].score),
+          correctCount: Number(existingSubs[0].correct_count),
+          totalQuestions: Number(existingSubs[0].total_questions),
+        };
+      }
+      return null;
+    }
+
+    if (attempt.started_at) {
+      const [dupSub] = await connection.query(
+        `SELECT id, score, correct_count, total_questions
+         FROM submissions
+         WHERE exam_id = ? AND student_id = ? AND started_at = ?
+         ORDER BY id DESC
+         LIMIT 1`,
+        [Number(exam.id), Number(userId), attempt.started_at]
+      );
+      if (dupSub.length > 0) {
+        await connection.query(
+          "UPDATE exam_attempts SET status = 'COMPLETED', is_unfocused = 0 WHERE exam_id = ? AND user_id = ?",
+          [Number(exam.id), Number(userId)]
+        );
+        await connection.commit();
+        emitProctorStudentState(exam.id, userId);
+        return {
+          alreadyFinalized: true,
+          submissionId: dupSub[0].id,
+          score: Number(dupSub[0].score),
+          correctCount: Number(dupSub[0].correct_count),
+          totalQuestions: Number(dupSub[0].total_questions),
+        };
+      }
+    }
+
+    const maxDurationSec = (Number(exam.duration_minutes) || 30) * 60;
+    const elapsedSec = Math.max(0, Number(attempt.elapsed_seconds) || 0);
+    let effectiveAllowedSec = maxDurationSec;
+    if (exam.close_at && attempt.started_at) {
+      const closeAtMs = new Date(exam.close_at).getTime();
+      const startMs = new Date(attempt.started_at).getTime();
+      if (Number.isFinite(closeAtMs) && Number.isFinite(startMs)) {
+        effectiveAllowedSec = Math.min(
+          maxDurationSec,
+          Math.max(0, Math.floor((closeAtMs - startMs) / 1000))
+        );
+      }
+    }
+
+    const prevBlueprint = parseAttemptBlueprint(attempt.attempt_blueprint_json);
+    let correctCount = 0;
+    let totalQ = 0;
+    let autoScore = 0;
+    let savedAnswers = {};
+
+    if (prevBlueprint) {
+      const bpIds = prevBlueprint.items.map((it) => it.questionId);
+      const [bpQRows] = await connection.query(
+        "SELECT id, correct_answer FROM questions WHERE id IN (?)",
+        [bpIds]
+      );
+      const qMap = new Map(bpQRows.map((q) => [Number(q.id), q]));
+      const validIds = new Set(bpIds.map(String));
+      savedAnswers = parseSafeDraftAnswers(attempt.draft_answers_json, validIds);
+      const graded = gradeAnswersWithBlueprint(prevBlueprint, qMap, savedAnswers);
+      correctCount = graded.correctCount;
+      totalQ = graded.totalQuestions;
+      autoScore = graded.score;
+    } else {
+      const [examQRows] = await connection.query(
+        `SELECT q.id, q.correct_answer
+         FROM exam_questions eq
+         INNER JOIN questions q ON eq.question_id = q.id
+         WHERE eq.exam_id = ?`,
+        [Number(exam.id)]
+      );
+      const validIds = new Set(examQRows.map((q) => String(q.id)));
+      savedAnswers = parseSafeDraftAnswers(attempt.draft_answers_json, validIds);
+      for (const q of examQRows) {
+        const choice = savedAnswers[String(q.id)];
+        if (choice && choice === q.correct_answer) {
+          correctCount++;
+        }
+      }
+      totalQ = examQRows.length;
+      autoScore = totalQ > 0 ? Number(((correctCount / totalQ) * 10).toFixed(2)) : 0;
+    }
+
+    const recordedTabSwitches = isAntiCheatExam
+      ? Math.max(0, Number(attempt.tab_switch_count) || 0)
+      : 0;
+    const recordedUnfocused = Math.min(
+      maxDurationSec,
+      Math.max(0, Number(attempt.unfocused_seconds) || 0)
+    );
+    const recordedTimeSpent = Math.min(
+      effectiveAllowedSec,
+      elapsedSec || effectiveAllowedSec
+    );
+
+    const [autoSubRes] = await connection.query(
+      `INSERT INTO submissions
+        (exam_id, student_id, score, correct_count, total_questions, time_spent_seconds, started_at, tab_switch_count, unfocused_seconds, answers_json, attempt_blueprint_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        Number(exam.id),
+        Number(userId),
+        autoScore,
+        correctCount,
+        totalQ,
+        recordedTimeSpent,
+        attempt.started_at,
+        recordedTabSwitches,
+        recordedUnfocused,
+        JSON.stringify(savedAnswers),
+        prevBlueprint ? JSON.stringify(prevBlueprint) : null,
+      ]
+    );
+    await connection.query(
+      "UPDATE exam_attempts SET status = 'COMPLETED', is_unfocused = 0 WHERE exam_id = ? AND user_id = ?",
+      [Number(exam.id), Number(userId)]
+    );
+    await connection.commit();
+    emitProctorStudentState(exam.id, userId);
+
+    return {
+      alreadyFinalized: false,
+      submissionId: autoSubRes.insertId,
+      score: autoScore,
+      correctCount,
+      totalQuestions: totalQ,
+    };
+  } catch (error) {
+    if (connection) await connection.rollback();
+    throw error;
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
 async function resolveStudentMajorGroup(user) {
   if (!user || user.role !== "STUDENT") return null;
   if (user.majorGroup) return user.majorGroup;
@@ -75,8 +294,7 @@ export async function getExams(req, res, next) {
         s.name AS subject_name,
         s.code AS subject_code,
         u.full_name AS teacher_name,
-        (SELECT COUNT(*) FROM exam_questions eq WHERE eq.exam_id = e.id) AS question_count,
-        (SELECT GROUP_CONCAT(eq.question_id ORDER BY eq.order_index ASC) FROM exam_questions eq WHERE eq.exam_id = e.id) AS question_ids_csv,
+        (SELECT COUNT(*) FROM exam_questions eq WHERE eq.exam_id = e.id) AS linked_question_count,
         (SELECT COUNT(*) FROM submissions sub WHERE sub.exam_id = e.id) AS submission_count
       FROM exams e
       INNER JOIN subjects s ON e.subject_id = s.id
@@ -112,22 +330,26 @@ export async function getExams(req, res, next) {
     sql += " ORDER BY e.id DESC";
 
     const [rows] = await pool.query(sql, params);
-    const formatted = rows.map(({ question_ids_csv, ...rest }) => {
+    const questionIdsMap = await loadExamQuestionIdsMap(
+      pool,
+      rows.map((r) => r.id)
+    );
+    const formatted = rows.map(({ linked_question_count, ...rest }) => {
       const antiCheatEnabled = Boolean(Number(rest.anti_cheat));
+      const questionIds = questionIdsMap.get(Number(rest.id)) || [];
       return {
         ...rest,
+        question_count: resolveExamQuestionCount(
+          rest,
+          linked_question_count ?? questionIds.length
+        ),
         anti_cheat: antiCheatEnabled ? 1 : 0,
         max_tab_switches: antiCheatEnabled
           ? Number(rest.max_tab_switches) >= 1
             ? Number(rest.max_tab_switches)
             : 3
           : null,
-        question_ids: question_ids_csv
-          ? String(question_ids_csv)
-              .split(",")
-              .map(Number)
-              .filter(Boolean)
-          : [],
+        question_ids: questionIds,
       };
     });
     return res.status(200).json({
@@ -188,6 +410,45 @@ export async function getExamById(req, res, next) {
         });
       }
       if (exam.close_at && now > new Date(exam.close_at)) {
+        const closeAtDate = new Date(exam.close_at);
+        const closeAtMs = closeAtDate.getTime();
+        if (Number.isFinite(closeAtMs) && now.getTime() > closeAtMs + 15_000) {
+          const [closedAttemptRows] = await pool.query(
+            `SELECT started_at, status, is_suspended
+             FROM exam_attempts
+             WHERE exam_id = ? AND user_id = ?
+             LIMIT 1`,
+            [id, req.user.id]
+          );
+          if (
+            closedAttemptRows.length > 0 &&
+            closedAttemptRows[0].status === "IN_PROGRESS" &&
+            Number(closedAttemptRows[0].is_suspended) !== 1 &&
+            closedAttemptRows[0].started_at &&
+            new Date(closedAttemptRows[0].started_at) <= closeAtDate
+          ) {
+            const finalized = await autoFinalizeAttemptInTransaction({
+              exam,
+              userId: req.user.id,
+              isAntiCheatExam,
+            });
+            if (finalized) {
+              return res.status(409).json({
+                success: false,
+                autoSubmitted: true,
+                isExpired: true,
+                message:
+                  "Đề thi đã quá thời gian đóng đề. Hệ thống đã tự động thu bài và chấm điểm theo bản nháp lưu gần nhất.",
+                data: {
+                  submissionId: finalized.submissionId,
+                  score: finalized.score,
+                  correctCount: finalized.correctCount,
+                  totalQuestions: finalized.totalQuestions,
+                },
+              });
+            }
+          }
+        }
         return res.status(403).json({
           success: false,
           message: "Đề thi đã hết hạn đóng đề.",
@@ -260,100 +521,27 @@ export async function getExamById(req, res, next) {
           Number(existingAttempt[0].tab_switch_count) > Number(exam.max_tab_switches);
 
         if (exceededTime || exceededViolation) {
-          const prevBlueprint = parseAttemptBlueprint(
-            existingAttempt[0].attempt_blueprint_json
-          );
-          let correctCount = 0;
-          let totalQ = 0;
-          let autoScore = 0;
-          let savedAnswers = {};
-
-          if (prevBlueprint) {
-            const bpIds = prevBlueprint.items.map((it) => it.questionId);
-            const [bpQRows] = await pool.query(
-              "SELECT id, correct_answer FROM questions WHERE id IN (?)",
-              [bpIds]
-            );
-            const qMap = new Map(bpQRows.map((q) => [Number(q.id), q]));
-            const validIds = new Set(bpIds.map(String));
-            savedAnswers = parseSafeDraftAnswers(
-              existingAttempt[0].draft_answers_json,
-              validIds
-            );
-            const graded = gradeAnswersWithBlueprint(prevBlueprint, qMap, savedAnswers);
-            correctCount = graded.correctCount;
-            totalQ = graded.totalQuestions;
-            autoScore = graded.score;
-          } else {
-            const [examQRows] = await pool.query(
-              `SELECT q.id, q.correct_answer
-               FROM exam_questions eq
-               INNER JOIN questions q ON eq.question_id = q.id
-               WHERE eq.exam_id = ?`,
-              [id]
-            );
-            const validIds = new Set(examQRows.map((q) => String(q.id)));
-            savedAnswers = parseSafeDraftAnswers(
-              existingAttempt[0].draft_answers_json,
-              validIds
-            );
-            for (const q of examQRows) {
-              const choice = savedAnswers[String(q.id)];
-              if (choice && choice === q.correct_answer) {
-                correctCount++;
-              }
-            }
-            totalQ = examQRows.length;
-            autoScore =
-              totalQ > 0 ? Number(((correctCount / totalQ) * 10).toFixed(2)) : 0;
-          }
-
-          const recordedTabSwitches = isAntiCheatExam
-            ? Math.max(0, Number(existingAttempt[0].tab_switch_count) || 0)
-            : 0;
-          const recordedUnfocused = Math.min(
-            maxDurationSec,
-            Math.max(0, Number(existingAttempt[0].unfocused_seconds) || 0)
-          );
-          const recordedTimeSpent = Math.min(maxDurationSec, elapsedSec || maxDurationSec);
-
-          const [autoSubRes] = await pool.query(
-            `INSERT INTO submissions
-              (exam_id, student_id, score, correct_count, total_questions, time_spent_seconds, started_at, tab_switch_count, unfocused_seconds, answers_json, attempt_blueprint_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              Number(id),
-              req.user.id,
-              autoScore,
-              correctCount,
-              totalQ,
-              recordedTimeSpent,
-              existingAttempt[0].started_at,
-              recordedTabSwitches,
-              recordedUnfocused,
-              JSON.stringify(savedAnswers),
-              prevBlueprint ? JSON.stringify(prevBlueprint) : null,
-            ]
-          );
-          await pool.query(
-            "UPDATE exam_attempts SET status = 'COMPLETED', is_unfocused = 0 WHERE exam_id = ? AND user_id = ?",
-            [id, req.user.id]
-          );
-          emitProctorStudentState(id, req.user.id);
-          return res.status(409).json({
-            success: false,
-            autoSubmitted: true,
-            isExpired: exceededTime,
-            message: exceededViolation
-              ? "Lượt làm bài trước của bạn đã vượt quá giới hạn vi phạm và được hệ thống tự động thu bài, chấm điểm."
-              : "Lượt làm bài trước của bạn đã hết thời gian quy định và được hệ thống tự động thu bài, chấm điểm theo đáp án lưu gần nhất.",
-            data: {
-              submissionId: autoSubRes.insertId,
-              score: autoScore,
-              correctCount,
-              totalQuestions: totalQ,
-            },
+          const finalized = await autoFinalizeAttemptInTransaction({
+            exam,
+            userId: req.user.id,
+            isAntiCheatExam,
           });
+          if (finalized) {
+            return res.status(409).json({
+              success: false,
+              autoSubmitted: true,
+              isExpired: exceededTime,
+              message: exceededViolation
+                ? "Lượt làm bài trước của bạn đã vượt quá giới hạn vi phạm và được hệ thống tự động thu bài, chấm điểm."
+                : "Lượt làm bài trước của bạn đã hết thời gian quy định và được hệ thống tự động thu bài, chấm điểm theo đáp án lưu gần nhất.",
+              data: {
+                submissionId: finalized.submissionId,
+                score: finalized.score,
+                correctCount: finalized.correctCount,
+                totalQuestions: finalized.totalQuestions,
+              },
+            });
+          }
         }
       }
 
@@ -380,11 +568,10 @@ export async function getExamById(req, res, next) {
       ]),
     ]);
 
-    const matrixCount =
-      (Number(exam.easy_count) || 0) +
-      (Number(exam.medium_count) || 0) +
-      (Number(exam.hard_count) || 0);
-    const questionCount = matrixCount > 0 ? matrixCount : Number(qCountRow[0]?.cnt || 0);
+    const questionCount = resolveExamQuestionCount(
+      exam,
+      Number(qCountRow[0]?.cnt || 0)
+    );
     const submissionCount = Number(subCountRow[0]?.cnt || 0);
     const myAttemptCount = Number(mySubCountRow[0]?.cnt || 0);
 
@@ -834,15 +1021,6 @@ async function saveExam(req, res, next, isUpdate) {
           message: `Ngân hàng môn học hiện không đủ câu hỏi theo ma trận yêu cầu (Có sẵn: ${easyPool.length} Dễ, ${mediumPool.length} Trung bình, ${hardPool.length} Khó).`,
         });
       }
-
-      if (resolvedQuestionIds.length === 0) {
-        const sampled = [
-          ...cryptoShuffle(easyPool).slice(0, finalEasyCount),
-          ...cryptoShuffle(mediumPool).slice(0, finalMediumCount),
-          ...cryptoShuffle(hardPool).slice(0, finalHardCount),
-        ];
-        resolvedQuestionIds = sampled.map((q) => Number(q.id));
-      }
     }
 
     const values = [
@@ -1047,8 +1225,7 @@ export async function getAdminExamOverview(req, res, next) {
         e.*,
         s.name AS subject_name,
         s.code AS subject_code,
-        (SELECT COUNT(*) FROM exam_questions eq WHERE eq.exam_id = e.id) AS question_count,
-        (SELECT GROUP_CONCAT(eq.question_id ORDER BY eq.order_index ASC) FROM exam_questions eq WHERE eq.exam_id = e.id) AS question_ids_csv,
+        (SELECT COUNT(*) FROM exam_questions eq WHERE eq.exam_id = e.id) AS linked_question_count,
         (SELECT COUNT(*) FROM submissions sub WHERE sub.exam_id = e.id) AS completed_count,
         (SELECT COUNT(*) FROM exam_attempts ea WHERE ea.exam_id = e.id AND ea.status = 'IN_PROGRESS' AND ea.started_at >= DATE_SUB(NOW(), INTERVAL (e.duration_minutes + 5) MINUTE)) AS in_progress_count
       FROM exams e
@@ -1056,20 +1233,25 @@ export async function getAdminExamOverview(req, res, next) {
       ORDER BY e.id DESC
     `);
 
+    const questionIdsMap = await loadExamQuestionIdsMap(
+      pool,
+      rows.map((r) => r.id)
+    );
+
     const alwaysOpen = [];
     const inProgressWindow = [];
     const closed = [];
 
     for (const rawExam of rows) {
-      const { question_ids_csv, ...rest } = rawExam;
+      const { linked_question_count, ...rest } = rawExam;
+      const questionIds = questionIdsMap.get(Number(rest.id)) || [];
       const exam = {
         ...rest,
-        question_ids: question_ids_csv
-          ? String(question_ids_csv)
-              .split(",")
-              .map(Number)
-              .filter(Boolean)
-          : [],
+        question_count: resolveExamQuestionCount(
+          rest,
+          linked_question_count ?? questionIds.length
+        ),
+        question_ids: questionIds,
       };
       const openAt = exam.open_at ? new Date(exam.open_at) : null;
       const closeAt = exam.close_at ? new Date(exam.close_at) : null;

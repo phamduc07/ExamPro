@@ -36,6 +36,7 @@ export default function LoginPage() {
 
   const [forgotStep, setForgotStep] = useState(0);
   const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotCooldown, setForgotCooldown] = useState(0);
   const [resetOtp, setResetOtp] = useState("");
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [resetConfirmPassword, setResetConfirmPassword] = useState("");
@@ -56,6 +57,14 @@ export default function LoginPage() {
     }, 1000);
     return () => clearInterval(timer);
   }, [cooldown]);
+
+  useEffect(() => {
+    if (forgotCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setForgotCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [forgotCooldown]);
 
   useEffect(() => {
     if (otpChallenge) {
@@ -126,7 +135,7 @@ export default function LoginPage() {
         });
         setOtpDigits(Array(OTP_LENGTH).fill(""));
         setCooldown(result.cooldownSeconds || 60);
-        setSuccessMessage("");
+        setSuccessMessage(result.message || "");
       } else {
         navigate("/");
       }
@@ -304,9 +313,30 @@ export default function LoginPage() {
     try {
       const res = await forgotPassword(forgotEmail);
       setForgotStep(2);
-      setSuccessMessage(res.message || "Mã OTP đặt lại mật khẩu đã được gửi về email.");
+      setForgotCooldown(res.data?.cooldownSeconds ?? 60);
+      setSuccessMessage(res.message || "Nếu email tồn tại trong hệ thống, mã OTP đã được gửi.");
     } catch (err) {
+      const retryAfter = err.response?.data?.data?.retryAfter;
+      if (retryAfter) setForgotCooldown(retryAfter);
       setError(err.response?.data?.message || "Không thể gửi mã OTP đặt lại mật khẩu.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendForgotOtp = async () => {
+    if (!forgotEmail || submitting || forgotCooldown > 0) return;
+    setError("");
+    setSuccessMessage("");
+    setSubmitting(true);
+    try {
+      const res = await forgotPassword(forgotEmail);
+      setForgotCooldown(res.data?.cooldownSeconds ?? 60);
+      setSuccessMessage(res.message || "Nếu email tồn tại trong hệ thống, mã OTP mới đã được gửi.");
+    } catch (err) {
+      const retryAfter = err.response?.data?.data?.retryAfter;
+      if (retryAfter) setForgotCooldown(retryAfter);
+      setError(err.response?.data?.message || "Không thể gửi lại mã OTP.");
     } finally {
       setSubmitting(false);
     }
@@ -532,6 +562,21 @@ export default function LoginPage() {
                     required
                   />
                 </div>
+                <div className="otp-actions-row">
+                  <span className="otp-expire-hint">Mã có hiệu lực trong 5 phút.</span>
+                  {forgotCooldown > 0 ? (
+                    <span className="otp-cooldown-text">Gửi lại sau {forgotCooldown}s</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-link-inline"
+                      disabled={submitting}
+                      onClick={handleResendForgotOtp}
+                    >
+                      Gửi lại mã OTP
+                    </button>
+                  )}
+                </div>
                 <div className="form-field">
                   <label>Mật khẩu mới (≥ 8 ký tự, chữ hoa, chữ thường, số) *</label>
                   <input
@@ -667,7 +712,7 @@ export default function LoginPage() {
               </div>
 
               <div className="otp-actions-row">
-                <span className="otp-expire-hint">Mã có hiệu lực trong 60 giây.</span>
+                <span className="otp-expire-hint">Mã có hiệu lực trong 5 phút.</span>
                 {cooldown > 0 ? (
                   <span className="otp-cooldown-text">Gửi lại sau {cooldown}s</span>
                 ) : (

@@ -109,9 +109,6 @@ export function AuthProvider({ children }) {
 
   const register = async (payload) => {
     const res = await axiosClient.post("/auth/register", payload);
-    if (res.data?.data) {
-      await axiosClient.post("/auth/logout").catch(() => {});
-    }
     return res.data;
   };
 
@@ -121,6 +118,11 @@ export function AuthProvider({ children }) {
       newPassword,
     });
     setSocketAuthToken(null);
+    try {
+      localStorage.removeItem("ptit_exam_token");
+    } catch {}
+    useExamStore.getState().resetExamSession();
+    setUser(null);
     return res.data;
   };
 

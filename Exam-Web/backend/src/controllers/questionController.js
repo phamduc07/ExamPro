@@ -378,12 +378,42 @@ export async function updateQuestion(req, res, next) {
       new Set([...linkedExamIds, ...subjectExamRows.map((r) => Number(r.id))])
     );
 
-    if (linkedExamIds.length > 0 && Number(subjectId) !== Number(existingRows[0].subject_id)) {
-      await connection.rollback();
-      return res.status(400).json({
-        success: false,
-        message: "Không thể đổi môn học của câu hỏi đang nằm trong đề thi.",
-      });
+    if (Number(subjectId) !== Number(existingRows[0].subject_id)) {
+      if (linkedExamIds.length > 0) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "Không thể đổi môn học của câu hỏi đang nằm trong đề thi.",
+        });
+      }
+      const [usedInSubBp] = await connection.query(
+        `SELECT id FROM submissions
+         WHERE attempt_blueprint_json IS NOT NULL
+           AND JSON_CONTAINS(JSON_EXTRACT(attempt_blueprint_json, '$.items[*].questionId'), CAST(? AS JSON))
+         LIMIT 1`,
+        [Number(id)]
+      );
+      if (usedInSubBp.length > 0) {
+        await connection.rollback();
+        return res.status(409).json({
+          success: false,
+          message: "Không thể đổi môn học của câu hỏi đã xuất hiện trong bài nộp của sinh viên.",
+        });
+      }
+      const [usedInAttemptBp] = await connection.query(
+        `SELECT id FROM exam_attempts
+         WHERE attempt_blueprint_json IS NOT NULL
+           AND JSON_CONTAINS(JSON_EXTRACT(attempt_blueprint_json, '$.items[*].questionId'), CAST(? AS JSON))
+         LIMIT 1`,
+        [Number(id)]
+      );
+      if (usedInAttemptBp.length > 0) {
+        await connection.rollback();
+        return res.status(409).json({
+          success: false,
+          message: "Không thể đổi môn học của câu hỏi đã xuất hiện trong lượt làm bài của sinh viên.",
+        });
+      }
     }
 
     await connection.query(
@@ -543,6 +573,20 @@ export async function deleteQuestion(req, res, next) {
       return res.status(409).json({
         success: false,
         message: "Câu hỏi đã xuất hiện trong bài thi của sinh viên nên không thể xóa.",
+      });
+    }
+    const [usedInActiveAttempt] = await pool.query(
+      `SELECT id FROM exam_attempts
+       WHERE status = 'IN_PROGRESS'
+         AND attempt_blueprint_json IS NOT NULL
+         AND JSON_CONTAINS(JSON_EXTRACT(attempt_blueprint_json, '$.items[*].questionId'), CAST(? AS JSON))
+       LIMIT 1`,
+      [Number(id)]
+    );
+    if (usedInActiveAttempt.length) {
+      return res.status(409).json({
+        success: false,
+        message: "Câu hỏi đang nằm trong lượt thi diễn ra của sinh viên nên không thể xóa.",
       });
     }
     const [result] = await pool.query("DELETE FROM questions WHERE id = ?", [id]);

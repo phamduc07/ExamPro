@@ -59,3 +59,30 @@ test("Lưu cộng dồn thời gian mất focus và khôi phục đáp án nháp
   useExamStore.getState().addUnfocusedMs(2500);
   assert.equal(useExamStore.getState().unfocusedMs, 7500);
 });
+
+test("Resume phiên thi cập nhật lại câu hỏi khi thứ tự đáp án từ Server thay đổi so với sessionStorage", () => {
+  const initialExam = {
+    id: 15,
+    duration_minutes: 10,
+    started_at: "2026-01-01T00:00:00.000Z",
+    remaining_seconds: 500,
+    questions: [
+      { id: 100, content: "Q1", option_a: "Opt1", option_b: "Opt2", option_c: "Opt3", option_d: "Opt4" },
+    ],
+  };
+  useExamStore.getState().startExamSession(initialExam, 11);
+  useExamStore.getState().selectAnswer(100, "A");
+  assert.equal(useExamStore.getState().answers[100], "A");
+
+  const serverExamDifferentOptions = {
+    ...initialExam,
+    draft_answers: { 100: "C" },
+    questions: [
+      { id: 100, content: "Q1", option_a: "Opt4", option_b: "Opt3", option_c: "Opt1", option_d: "Opt2" },
+    ],
+  };
+  useExamStore.getState().startExamSession(serverExamDifferentOptions, 11);
+  assert.equal(useExamStore.getState().questions[0].option_a, "Opt4");
+  assert.equal(useExamStore.getState().questions[0].option_c, "Opt1");
+  assert.equal(useExamStore.getState().answers[100], "C");
+});

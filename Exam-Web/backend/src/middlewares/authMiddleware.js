@@ -9,7 +9,34 @@ export {
 
 export const AUTH_COOKIE_NAME = "ptit_access_token";
 const AUTH_CACHE_TTL_MS = 2000;
+const DEFAULT_JWT_EXPIRES_MS = 4 * 60 * 60 * 1000;
 const tokenVersionCache = new Map();
+
+export function parseExpiresInToMs(expiresIn, fallbackMs = DEFAULT_JWT_EXPIRES_MS) {
+  if (typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0) {
+    return Math.floor(expiresIn * 1000);
+  }
+  if (typeof expiresIn !== "string") return fallbackMs;
+  const trimmed = expiresIn.trim();
+  if (!trimmed) return fallbackMs;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return secs > 0 ? secs * 1000 : fallbackMs;
+  }
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/i);
+  if (!match) return fallbackMs;
+  const value = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(value) || value <= 0) return fallbackMs;
+  const multipliers = {
+    ms: 1,
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+  };
+  return Math.floor(value * multipliers[unit]);
+}
 
 export function getAuthCookieOptions() {
   return {
@@ -17,7 +44,7 @@ export function getAuthCookieOptions() {
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
-    maxAge: 4 * 60 * 60 * 1000,
+    maxAge: parseExpiresInToMs(process.env.JWT_EXPIRES_IN || "4h"),
   };
 }
 
@@ -117,7 +144,7 @@ export async function authenticateRawToken(token) {
     };
   }
 
-  if (decoded.purpose) {
+  if (decoded.purpose && decoded.purpose !== "SOCKET_AUTH") {
     return {
       ok: false,
       code: "TEMP_TOKEN",
@@ -250,6 +277,10 @@ export async function verifyToken(req, res, next) {
 
     req.user = {
       ...decoded,
+      id: Number(decoded.id),
+      fullName: authState.full_name || decoded.fullName || "",
+      studentCode: authState.student_code ?? decoded.studentCode ?? null,
+      majorGroup: authState.major_group ?? decoded.majorGroup ?? null,
       email: authState.email || decoded.email,
       role: authState.role || decoded.role,
       is_super_admin: authState.is_super_admin,

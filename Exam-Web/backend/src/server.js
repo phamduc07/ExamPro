@@ -20,6 +20,23 @@ const PORT = Number(process.env.PORT) || 5000;
 
 app.set("trust proxy", 1);
 
+const allowedOrigins = buildAllowedOriginsSet();
+
+function buildCspConnectSrc(originsSet) {
+  const sources = new Set(["'self'"]);
+  for (const origin of originsSet) {
+    sources.add(origin);
+    if (origin.startsWith("https://")) {
+      sources.add(`wss://${origin.slice("https://".length)}`);
+    } else if (origin.startsWith("http://")) {
+      sources.add(`ws://${origin.slice("http://".length)}`);
+    }
+  }
+  return Array.from(sources).join(" ");
+}
+
+const cspConnectSrc = buildCspConnectSrc(allowedOrigins);
+
 app.use((req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -27,7 +44,7 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; connect-src 'self' https: http: wss: ws:;"
+    `default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; connect-src ${cspConnectSrc};`
   );
   if (process.env.NODE_ENV === "production" || req.secure) {
     res.setHeader(
@@ -37,8 +54,6 @@ app.use((req, res, next) => {
   }
   next();
 });
-
-const allowedOrigins = buildAllowedOriginsSet();
 
 app.use(
   cors({

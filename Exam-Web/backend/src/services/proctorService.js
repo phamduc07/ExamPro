@@ -493,18 +493,42 @@ export async function recordViolationWithLog({
       Number(activeAttempt.unfocused_seconds) || 0
     );
 
-    const [logInsert] = await connection.query(
-      `INSERT INTO exam_violation_logs
-        (exam_id, user_id, client_event_id, reason, unfocused_seconds_snapshot, status, created_at)
-       VALUES (?, ?, ?, ?, ?, 'PENDING', NOW())`,
-      [
-        numericExamId,
-        numericUserId,
-        cleanEventId,
-        cleanReason,
-        effectiveUnfocused,
-      ]
-    );
+    let logInsert;
+    try {
+      const [insertRes] = await connection.query(
+        `INSERT INTO exam_violation_logs
+          (exam_id, user_id, client_event_id, reason, unfocused_seconds_snapshot, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'PENDING', NOW())`,
+        [
+          numericExamId,
+          numericUserId,
+          cleanEventId,
+          cleanReason,
+          effectiveUnfocused,
+        ]
+      );
+      logInsert = insertRes;
+    } catch (insertErr) {
+      if (insertErr?.code === "ER_DUP_ENTRY" && cleanEventId) {
+        const currentTabCount = Math.max(
+          0,
+          Number(activeAttempt.tab_switch_count) || 0
+        );
+        await connection.rollback();
+        return {
+          antiCheatEnabled: true,
+          deduplicated: true,
+          isSuspended: false,
+          tabSwitchCount: currentTabCount,
+          maxTabSwitches: maxAllowed,
+          forceSubmit: currentTabCount > maxAllowed,
+          submissionId: null,
+          violationLog: null,
+          studentRow: null,
+        };
+      }
+      throw insertErr;
+    }
 
     const [validCountRows] = await connection.query(
       `SELECT COUNT(*) AS cnt

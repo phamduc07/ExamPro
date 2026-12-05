@@ -72,10 +72,26 @@ function signForceChangePasswordToken(user) {
     {
       id: user.id,
       email: user.email,
+      tokenVersion: Number(user.token_version ?? 1),
       purpose: "FORCE_CHANGE_PASSWORD",
     },
     process.env.JWT_SECRET,
     { expiresIn: "15m" }
+  );
+}
+
+function signSocketToken(user, sessionId) {
+  const secret = process.env.JWT_SECRET;
+  const expiresIn = process.env.SOCKET_TOKEN_EXPIRES_IN || "15m";
+  return jwt.sign(
+    {
+      ...formatUserPayload(user),
+      sessionId,
+      session_id: sessionId,
+      purpose: "SOCKET_AUTH",
+    },
+    secret,
+    { expiresIn }
   );
 }
 
@@ -191,6 +207,7 @@ export async function sendRegisterOtp(req, res, next) {
 }
 
 export async function register(req, res, next) {
+  let connection;
   try {
     const { fullName, email, password, otp } = req.body;
 
@@ -230,11 +247,15 @@ export async function register(req, res, next) {
       });
     }
 
-    const [otpRows] = await pool.query(
-      "SELECT id, otp_hash, attempts, (expires_at < NOW()) AS is_expired FROM email_otps WHERE email = ?",
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [otpRows] = await connection.query(
+      "SELECT id, otp_hash, attempts, (expires_at < NOW()) AS is_expired FROM email_otps WHERE email = ? FOR UPDATE",
       [normalizedEmail]
     );
     if (otpRows.length === 0) {
+      await connection.rollback();
       return res.status(400).json({
         success: false,
         message: "Bạn chưa yêu cầu mã OTP hoặc mã đã hết hạn. Vui lòng gửi lại mã OTP.",
@@ -243,15 +264,17 @@ export async function register(req, res, next) {
 
     const otpRow = otpRows[0];
     if (otpRow.is_expired) {
-      await pool.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+      await connection.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+      await connection.commit();
       return res.status(400).json({
         success: false,
-        message: "Mã OTP đã hết hạn (quá 60 giây). Vui lòng gửi lại mã OTP mới.",
+        message: `Mã OTP đã hết hạn (quá ${OTP_EXPIRE_MINUTES} phút). Vui lòng gửi lại mã OTP mới.`,
       });
     }
 
-    if (otpRow.attempts >= OTP_MAX_ATTEMPTS) {
-      await pool.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+    if (Number(otpRow.attempts) >= OTP_MAX_ATTEMPTS) {
+      await connection.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+      await connection.commit();
       return res.status(429).json({
         success: false,
         message: "Bạn đã nhập sai OTP quá nhiều lần. Vui lòng gửi lại mã OTP mới.",
@@ -260,15 +283,17 @@ export async function register(req, res, next) {
 
     const isOtpValid = await bcrypt.compare(otp.trim(), otpRow.otp_hash);
     if (!isOtpValid) {
-      const nextAttempts = otpRow.attempts + 1;
+      const nextAttempts = Number(otpRow.attempts) + 1;
       if (nextAttempts >= OTP_MAX_ATTEMPTS) {
-        await pool.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+        await connection.query("DELETE FROM email_otps WHERE id = ?", [otpRow.id]);
+        await connection.commit();
         return res.status(429).json({
           success: false,
           message: "Mã OTP không đúng và đã bị hủy do nhập sai quá 5 lần. Vui lòng gửi lại mã OTP mới.",
         });
       }
-      await pool.query("UPDATE email_otps SET attempts = ? WHERE id = ?", [nextAttempts, otpRow.id]);
+      await connection.query("UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?", [otpRow.id]);
+      await connection.commit();
       return res.status(400).json({
         success: false,
         message: `Mã OTP không chính xác. Bạn còn ${OTP_MAX_ATTEMPTS - nextAttempts} lần thử.`,
@@ -278,13 +303,14 @@ export async function register(req, res, next) {
     const passwordHash = await bcrypt.hash(password, 10);
     const validRole = "STUDENT";
 
-    const [result] = await pool.query(
+    const [result] = await connection.query(
       `INSERT INTO users (full_name, email, password_hash, role, student_code, major_group)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [fullName.trim(), normalizedEmail, passwordHash, validRole, parsed.studentId, parsed.majorGroup]
     );
 
-    await pool.query("DELETE FROM email_otps WHERE email = ?", [normalizedEmail]);
+    await connection.query("DELETE FROM email_otps WHERE email = ?", [normalizedEmail]);
+    await connection.commit();
 
     const newUser = {
       id: result.insertId,
@@ -295,18 +321,18 @@ export async function register(req, res, next) {
       major_group: parsed.majorGroup,
     };
 
-    const { token } = await issueAuthenticatedSession(res, newUser);
-
     return res.status(201).json({
       success: true,
-      message: "Xác thực email và đăng ký tài khoản thành công!",
+      message: "Xác thực email và đăng ký tài khoản thành công! Vui lòng đăng nhập để tiếp tục.",
       data: {
-        token,
         user: formatUserPayload(newUser),
       },
     });
   } catch (error) {
+    if (connection) await connection.rollback();
     next(error);
+  } finally {
+    if (connection) connection.release();
   }
 }
 
@@ -407,9 +433,7 @@ export async function login(req, res, next) {
       );
       return res.status(401).json({
         success: false,
-        message: `Email hoặc mật khẩu không chính xác (còn ${
-          MAX_FAILED_LOGIN_ATTEMPTS - nextFailed
-        } lần thử).`,
+        message: "Email hoặc mật khẩu không chính xác.",
       });
     }
 
@@ -540,6 +564,7 @@ export async function login(req, res, next) {
 }
 
 export async function verifyAdminLoginOtp(req, res, next) {
+  let connection;
   try {
     const { challengeToken, otp } = req.body;
     const challenge = verifyAdminChallenge(challengeToken);
@@ -562,11 +587,15 @@ export async function verifyAdminLoginOtp(req, res, next) {
       otp.trim() === DEMO_SUPER_ADMIN_OTP;
 
     if (!isDemoAdminStaticOtp) {
-      const [otpRows] = await pool.query(
-        "SELECT id, otp_hash, attempts, (expires_at < NOW()) AS is_expired FROM login_otps WHERE user_id = ?",
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+
+      const [otpRows] = await connection.query(
+        "SELECT id, otp_hash, attempts, (expires_at < NOW()) AS is_expired FROM login_otps WHERE user_id = ? FOR UPDATE",
         [challenge.id]
       );
       if (otpRows.length === 0) {
+        await connection.rollback();
         return res.status(400).json({
           success: false,
           message: "Mã OTP không tồn tại hoặc đã được sử dụng. Vui lòng yêu cầu gửi lại mã.",
@@ -575,15 +604,17 @@ export async function verifyAdminLoginOtp(req, res, next) {
 
       const otpRow = otpRows[0];
       if (otpRow.is_expired) {
-        await pool.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+        await connection.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+        await connection.commit();
         return res.status(400).json({
           success: false,
-          message: "Mã OTP đã hết hạn (quá 60 giây). Vui lòng gửi lại mã mới.",
+          message: `Mã OTP đã hết hạn (quá ${OTP_EXPIRE_MINUTES} phút). Vui lòng gửi lại mã mới.`,
         });
       }
 
-      if (otpRow.attempts >= OTP_MAX_ATTEMPTS) {
-        await pool.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+      if (Number(otpRow.attempts) >= OTP_MAX_ATTEMPTS) {
+        await connection.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+        await connection.commit();
         return res.status(429).json({
           success: false,
           message: "Bạn đã nhập sai OTP quá nhiều lần. Vui lòng đăng nhập lại để nhận mã mới.",
@@ -592,20 +623,27 @@ export async function verifyAdminLoginOtp(req, res, next) {
 
       const isOtpValid = await bcrypt.compare(otp.trim(), otpRow.otp_hash);
       if (!isOtpValid) {
-        const nextAttempts = otpRow.attempts + 1;
+        const nextAttempts = Number(otpRow.attempts) + 1;
         if (nextAttempts >= OTP_MAX_ATTEMPTS) {
-          await pool.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+          await connection.query("DELETE FROM login_otps WHERE id = ?", [otpRow.id]);
+          await connection.commit();
           return res.status(429).json({
             success: false,
             message: "Mã OTP không đúng và đã bị hủy do nhập sai quá 5 lần. Vui lòng đăng nhập lại.",
           });
         }
-        await pool.query("UPDATE login_otps SET attempts = ? WHERE id = ?", [nextAttempts, otpRow.id]);
+        await connection.query("UPDATE login_otps SET attempts = attempts + 1 WHERE id = ?", [otpRow.id]);
+        await connection.commit();
         return res.status(400).json({
           success: false,
           message: `Mã OTP không chính xác. Bạn còn ${OTP_MAX_ATTEMPTS - nextAttempts} lần thử.`,
         });
       }
+
+      await connection.query("DELETE FROM login_otps WHERE user_id = ?", [challenge.id]);
+      await connection.commit();
+      connection.release();
+      connection = null;
     }
 
     const [userRows] = await pool.query(
@@ -620,7 +658,9 @@ export async function verifyAdminLoginOtp(req, res, next) {
     }
 
     const user = userRows[0];
-    await pool.query("DELETE FROM login_otps WHERE user_id = ?", [user.id]);
+    if (isDemoAdminStaticOtp) {
+      await pool.query("DELETE FROM login_otps WHERE user_id = ?", [user.id]);
+    }
 
     if (Number(user.is_super_admin) !== 1 && Number(user.first_login_approved) === 0) {
       await pool.query("UPDATE users SET pending_first_login = 1 WHERE id = ?", [
@@ -630,6 +670,7 @@ export async function verifyAdminLoginOtp(req, res, next) {
         {
           id: user.id,
           email: user.email,
+          tokenVersion: Number(user.token_version ?? 1),
           purpose: "ADMIN_FIRST_LOGIN_APPROVAL",
         },
         process.env.JWT_SECRET,
@@ -670,7 +711,10 @@ export async function verifyAdminLoginOtp(req, res, next) {
       },
     });
   } catch (error) {
+    if (connection) await connection.rollback();
     next(error);
+  } finally {
+    if (connection) connection.release();
   }
 }
 
@@ -712,7 +756,31 @@ export async function checkAdminApprovalStatus(req, res, next) {
     }
 
     const user = userRows[0];
+    const currentVersion = Number(user.token_version ?? 1);
+    if (
+      decoded.tokenVersion !== undefined &&
+      Number(decoded.tokenVersion) !== currentVersion
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Phiên chờ phê duyệt đã được sử dụng hoặc hết hiệu lực. Vui lòng đăng nhập lại.",
+      });
+    }
+
     if (Number(user.first_login_approved) === 1 || Number(user.is_super_admin) === 1) {
+      const [consumeRes] = await pool.query(
+        "UPDATE users SET token_version = token_version + 1 WHERE id = ? AND token_version = ?",
+        [user.id, currentVersion]
+      );
+      if (consumeRes.affectedRows === 0) {
+        return res.status(401).json({
+          success: false,
+          message: "Phiên chờ phê duyệt đã được sử dụng. Vui lòng đăng nhập lại.",
+        });
+      }
+      user.token_version = currentVersion + 1;
+      invalidateTokenVersionCache(user.id);
+
       if (Number(user.must_change_password) === 1) {
         return res.status(200).json({
           success: true,
@@ -852,7 +920,7 @@ export async function getMe(req, res, next) {
 
     const u = rows[0];
     const socketToken = req.user?.sessionId
-      ? signUserToken(u, req.user.sessionId)
+      ? signSocketToken(u, req.user.sessionId)
       : undefined;
     return res.status(200).json({
       success: true,
@@ -920,6 +988,7 @@ export async function changePassword(req, res, next) {
       [nextHash, req.user.id]
     );
     invalidateTokenVersionCache(req.user.id);
+    disconnectReplacedUserSockets(req.user.id, null);
     clearAuthCookie(res);
 
     return res.status(200).json({
@@ -941,15 +1010,21 @@ export async function forgotPassword(req, res, next) {
       });
     }
     const normalizedEmail = email.trim().toLowerCase();
+    const neutralSuccessPayload = {
+      success: true,
+      message: "Nếu email tồn tại trong hệ thống, mã OTP đã được gửi.",
+      data: {
+        cooldownSeconds: OTP_COOLDOWN_SECONDS,
+        expiresInSeconds: OTP_EXPIRE_MINUTES * 60,
+      },
+    };
+
     const [rows] = await pool.query(
       "SELECT id, full_name, email FROM users WHERE email = ?",
       [normalizedEmail]
     );
     if (!rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Không tìm thấy tài khoản nào gắn với email này.",
-      });
+      return res.status(200).json(neutralSuccessPayload);
     }
 
     const [recentRows] = await pool.query(
@@ -965,9 +1040,11 @@ export async function forgotPassword(req, res, next) {
       recentRows[0].elapsed !== null &&
       Number(recentRows[0].elapsed) < OTP_COOLDOWN_SECONDS
     ) {
+      const retryAfter = OTP_COOLDOWN_SECONDS - Number(recentRows[0].elapsed);
       return res.status(429).json({
         success: false,
-        message: "Vui lòng đợi 60 giây trước khi yêu cầu gửi lại mã OTP.",
+        message: `Vui lòng đợi ${retryAfter} giây trước khi yêu cầu gửi lại mã OTP.`,
+        data: { retryAfter },
       });
     }
 
@@ -988,16 +1065,14 @@ export async function forgotPassword(req, res, next) {
       [user.email, otpHash, OTP_EXPIRE_MINUTES]
     );
 
-    return res.status(200).json({
-      success: true,
-      message: "Mã OTP 6 chữ số đặt lại mật khẩu đã được gửi về email của bạn.",
-    });
+    return res.status(200).json(neutralSuccessPayload);
   } catch (error) {
     next(error);
   }
 }
 
 export async function resetPassword(req, res, next) {
+  let connection;
   try {
     const { email, otp, newPassword } = req.body;
     if (!isText(email, 150) || typeof otp !== "string" || !/^\d{6}$/.test(otp.trim())) {
@@ -1012,26 +1087,40 @@ export async function resetPassword(req, res, next) {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
-    const [resetRows] = await pool.query(
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [resetRows] = await connection.query(
       `SELECT id, otp_code, failed_attempts, (expires_at < NOW()) AS is_expired
        FROM password_resets
        WHERE email = ? AND used = 0
        ORDER BY id DESC
-       LIMIT 1`,
+       LIMIT 1
+       FOR UPDATE`,
       [normalizedEmail]
     );
 
     if (!resetRows.length) {
+      await connection.rollback();
       return res.status(400).json({
         success: false,
         message: "Mã OTP không tồn tại hoặc đã được sử dụng.",
       });
     }
     if (resetRows[0].is_expired) {
-      await pool.query("UPDATE password_resets SET used = 1 WHERE id = ?", [resetRows[0].id]);
+      await connection.query("UPDATE password_resets SET used = 1 WHERE id = ?", [resetRows[0].id]);
+      await connection.commit();
       return res.status(400).json({
         success: false,
         message: "Mã OTP đã hết hạn. Vui lòng yêu cầu mã mới.",
+      });
+    }
+    if (Number(resetRows[0].failed_attempts) >= OTP_MAX_ATTEMPTS) {
+      await connection.query("UPDATE password_resets SET used = 1 WHERE id = ?", [resetRows[0].id]);
+      await connection.commit();
+      return res.status(429).json({
+        success: false,
+        message: "Bạn đã nhập sai OTP quá 5 lần. Vui lòng yêu cầu gửi lại mã mới.",
       });
     }
 
@@ -1039,39 +1128,44 @@ export async function resetPassword(req, res, next) {
     if (!isValid) {
       const nextFailed = (Number(resetRows[0].failed_attempts) || 0) + 1;
       if (nextFailed >= OTP_MAX_ATTEMPTS) {
-        await pool.query(
-          "UPDATE password_resets SET failed_attempts = ?, used = 1 WHERE id = ?",
-          [nextFailed, resetRows[0].id]
+        await connection.query(
+          "UPDATE password_resets SET failed_attempts = failed_attempts + 1, used = 1 WHERE id = ?",
+          [resetRows[0].id]
         );
-        return res.status(400).json({
+        await connection.commit();
+        return res.status(429).json({
           success: false,
           message: "Bạn đã nhập sai OTP quá 5 lần. Vui lòng yêu cầu gửi lại mã mới.",
         });
       }
-      await pool.query(
-        "UPDATE password_resets SET failed_attempts = ? WHERE id = ?",
-        [nextFailed, resetRows[0].id]
+      await connection.query(
+        "UPDATE password_resets SET failed_attempts = failed_attempts + 1 WHERE id = ?",
+        [resetRows[0].id]
       );
+      await connection.commit();
       return res.status(400).json({
         success: false,
         message: `Mã OTP không chính xác (còn ${OTP_MAX_ATTEMPTS - nextFailed} lần thử).`,
       });
     }
 
-    const [userRows] = await pool.query("SELECT id FROM users WHERE email = ?", [
+    const [userRows] = await connection.query("SELECT id FROM users WHERE email = ?", [
       normalizedEmail,
     ]);
     const nextHash = await bcrypt.hash(newPassword, 10);
-    await pool.query("UPDATE password_resets SET used = 1 WHERE email = ?", [normalizedEmail]);
-    await pool.query(
+    await connection.query("UPDATE password_resets SET used = 1 WHERE email = ?", [normalizedEmail]);
+    await connection.query(
       `UPDATE users
        SET password_hash = ?, must_change_password = 0, token_version = token_version + 1,
            active_session_id = NULL, failed_login_attempts = 0, locked_until = NULL
        WHERE email = ?`,
       [nextHash, normalizedEmail]
     );
+    await connection.commit();
+
     if (userRows.length > 0) {
       invalidateTokenVersionCache(userRows[0].id);
+      disconnectReplacedUserSockets(userRows[0].id, null);
     }
     clearAuthCookie(res);
 
@@ -1080,7 +1174,10 @@ export async function resetPassword(req, res, next) {
       message: "Đặt lại mật khẩu thành công! Bạn có thể đăng nhập bằng mật khẩu mới.",
     });
   } catch (error) {
+    if (connection) await connection.rollback();
     next(error);
+  } finally {
+    if (connection) connection.release();
   }
 }
 
@@ -1111,16 +1208,55 @@ export async function forceChangePassword(req, res, next) {
       return res.status(400).json({ success: false, message: passError });
     }
 
+    const [existingRows] = await pool.query("SELECT * FROM users WHERE id = ?", [decoded.id]);
+    if (!existingRows[0]) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy người dùng.",
+      });
+    }
+
+    const targetUser = existingRows[0];
+    if (Number(targetUser.must_change_password) !== 1) {
+      return res.status(403).json({
+        success: false,
+        message: "Tài khoản không ở trạng thái bắt buộc đổi mật khẩu hoặc phiên đổi mật khẩu đã được sử dụng.",
+      });
+    }
+
+    const currentVersion = Number(targetUser.token_version ?? 1);
+    if (
+      decoded.tokenVersion !== undefined &&
+      Number(decoded.tokenVersion) !== currentVersion
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Phiên đổi mật khẩu đã bị thu hồi hoặc đã được sử dụng. Vui lòng đăng nhập lại.",
+      });
+    }
+
     const nextHash = await bcrypt.hash(newPassword, 10);
-    await pool.query(
+    const [updateRes] = await pool.query(
       `UPDATE users
        SET password_hash = ?, must_change_password = 0, token_version = token_version + 1
-       WHERE id = ?`,
-      [nextHash, decoded.id]
+       WHERE id = ? AND must_change_password = 1 AND token_version = ?`,
+      [nextHash, decoded.id, currentVersion]
     );
+    if (updateRes.affectedRows === 0) {
+      return res.status(403).json({
+        success: false,
+        message: "Phiên đổi mật khẩu đã được sử dụng hoặc không còn hợp lệ.",
+      });
+    }
     invalidateTokenVersionCache(decoded.id);
 
     const [rows] = await pool.query("SELECT * FROM users WHERE id = ?", [decoded.id]);
+    if (!rows[0]) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy người dùng.",
+      });
+    }
     const updatedUser = rows[0];
     const { token } = await issueAuthenticatedSession(res, updatedUser);
 

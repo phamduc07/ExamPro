@@ -198,6 +198,7 @@ export async function createAdmin(req, res, next) {
           [req.user.id]
         );
         invalidateTokenVersionCache(req.user.id);
+        disconnectReplacedUserSockets(req.user.id, null);
         clearAuthCookie(res);
         return res.status(400).json({
           success: false,
@@ -249,6 +250,7 @@ export async function createAdmin(req, res, next) {
         [existingUser.id]
       );
       invalidateTokenVersionCache(existingUser.id);
+      disconnectReplacedUserSockets(existingUser.id, null);
 
       await pool.query(
         `INSERT INTO admin_logs (admin_id, admin_name, action_type, exam_title, subject_code, details)

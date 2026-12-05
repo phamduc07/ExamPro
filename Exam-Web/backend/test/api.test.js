@@ -175,7 +175,13 @@ test("Đăng ký bắt buộc email @stu.ptit.edu.vn, tự tách MSV & khối ng
   assert.equal(result.body.data.user.role, "STUDENT");
   assert.equal(result.body.data.user.studentCode, "B25DCCC302");
   assert.equal(result.body.data.user.majorGroup, "KY_THUAT");
-  assert.equal((await request("/questions", { token: result.body.data.token })).status, 403);
+  assert.equal(result.body.data.token, undefined);
+  const regLogin = await request("/auth/login", {
+    method: "POST",
+    body: { email: payload.email, password: payload.password },
+  });
+  assert.equal(regLogin.status, 200);
+  assert.equal((await request("/questions", { token: regLogin.body.data.token })).status, 403);
 
   // Trùng email đã đăng ký -> 409
   const usedEmailRes = await request("/auth/register/send-otp", {
@@ -416,7 +422,6 @@ test("Rút ngẫu nhiên câu hỏi theo độ khó, trộn thứ tự câu hỏ
       easyCount: 2,
       mediumCount: 2,
       hardCount: 1,
-      questionIds: createdQuestions.slice(0, 5),
     },
   });
   assert.equal(dynamicExamRes.status, 201);
@@ -938,13 +943,16 @@ test("Chặn triệt để lỗ hổng tự tạo exam_attempts qua /violation v
     token: studentToken,
     body: { examId: secExamId, answers: { [questionId]: stuRightKey }, timeSpentSeconds: 60 },
   });
-  assert.equal(lateCloseSub.status, 403);
+  assert.equal(lateCloseSub.status, 400);
+  assert.equal(lateCloseSub.body.autoSubmitted, true);
+  assert.equal(lateCloseSub.body.isExpired, true);
+  assert.equal(lateCloseSub.body.data.score, 10);
 
   const [stuSubsAfterClose] = await pool.query(
     "SELECT id FROM submissions WHERE exam_id = ? AND student_id = (SELECT id FROM users WHERE email = 'student@ptit.edu.vn')",
     [secExamId]
   );
-  assert.equal(stuSubsAfterClose.length, 0);
+  assert.equal(stuSubsAfterClose.length, 1);
 
   // 4. Trường hợp started_at > close_at (kể cả khi close_at mới qua 2 giây, nằm trong 15s grace) -> vẫn bị từ chối 403
   await pool.query(
@@ -952,7 +960,7 @@ test("Chặn triệt để lỗ hổng tự tạo exam_attempts qua /violation v
     [secExamId]
   );
   await pool.query(
-    "UPDATE exam_attempts SET started_at = DATE_SUB(NOW(), INTERVAL 1 SECOND) WHERE exam_id = ? AND user_id = (SELECT id FROM users WHERE email = 'student@ptit.edu.vn')",
+    "UPDATE exam_attempts SET status = 'IN_PROGRESS', started_at = DATE_SUB(NOW(), INTERVAL 1 SECOND) WHERE exam_id = ? AND user_id = (SELECT id FROM users WHERE email = 'student@ptit.edu.vn')",
     [secExamId]
   );
 

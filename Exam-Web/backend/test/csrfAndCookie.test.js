@@ -1,12 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import jwt from "jsonwebtoken";
+import { pool } from "../src/config/db.js";
 import {
   AUTH_COOKIE_NAME,
   getAuthCookieOptions,
+  parseExpiresInToMs,
   setAuthCookie,
   clearAuthCookie,
+  verifyToken,
+  authenticateRawToken,
+  invalidateTokenVersionCache,
   createCsrfProtection,
   buildAllowedOriginsSet,
+  isTrustedFrontendOrigin,
 } from "../src/middlewares/authMiddleware.js";
 
 function invokeMiddleware(middleware, reqOverrides = {}) {
@@ -157,4 +164,85 @@ test("CSRF middleware chặn POST/PUT/PATCH/DELETE không hợp lệ (403) và c
     if (originalFrontendUrl === undefined) delete process.env.FRONTEND_URL;
     else process.env.FRONTEND_URL = originalFrontendUrl;
   }
+});
+
+test("Cookie maxAge đồng bộ với JWT_EXPIRES_IN và production chặn localhost origin không nằm trong FRONTEND_URL", () => {
+  const origJwtExp = process.env.JWT_EXPIRES_IN;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origFrontend = process.env.FRONTEND_URL;
+  try {
+    process.env.JWT_EXPIRES_IN = "2h";
+    assert.equal(parseExpiresInToMs("2h"), 2 * 60 * 60 * 1000);
+    assert.equal(getAuthCookieOptions().maxAge, 2 * 60 * 60 * 1000);
+
+    process.env.NODE_ENV = "production";
+    process.env.FRONTEND_URL = "https://exam.ptit.edu.vn";
+    const prodOrigins = buildAllowedOriginsSet();
+    assert.equal(isTrustedFrontendOrigin("http://localhost:5173", prodOrigins), false);
+    assert.equal(isTrustedFrontendOrigin("http://127.0.0.1:5173", prodOrigins), false);
+    assert.equal(isTrustedFrontendOrigin("https://exam.ptit.edu.vn", prodOrigins), true);
+  } finally {
+    if (origJwtExp === undefined) delete process.env.JWT_EXPIRES_IN;
+    else process.env.JWT_EXPIRES_IN = origJwtExp;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origFrontend === undefined) delete process.env.FRONTEND_URL;
+    else process.env.FRONTEND_URL = origFrontend;
+  }
+});
+
+test("verifyToken chặn SOCKET_AUTH token nhưng authenticateRawToken chấp nhận; verifyToken gán thông tin mới nhất từ DB", async (t) => {
+  process.env.JWT_SECRET = process.env.JWT_SECRET || "unit_test_secret_key";
+  invalidateTokenVersionCache(501);
+  t.mock.method(pool, "query", async () => [[{
+    id: 501,
+    full_name: "Tên Mới Nhất",
+    student_code: "B22DCCN501",
+    major_group: "KY_THUAT",
+    email: "sv501@stu.ptit.edu.vn",
+    role: "STUDENT",
+    is_super_admin: 0,
+    token_version: 2,
+    active_session_id: "sess-501",
+  }]]);
+
+  const socketToken = jwt.sign(
+    { id: 501, email: "old@stu.ptit.edu.vn", role: "STUDENT", tokenVersion: 2, sessionId: "sess-501", purpose: "SOCKET_AUTH" },
+    process.env.JWT_SECRET,
+    { expiresIn: "15m" }
+  );
+
+  // REST API verifyToken phải từ chối SOCKET_AUTH token
+  let restStatus = 200;
+  let restNext = false;
+  await verifyToken(
+    { headers: { authorization: `Bearer ${socketToken}` } },
+    { status(c) { restStatus = c; return this; }, json() { return this; }, clearCookie() {} },
+    () => { restNext = true; }
+  );
+  assert.equal(restNext, false);
+  assert.equal(restStatus, 401);
+
+  // Socket authenticateRawToken phải chấp nhận SOCKET_AUTH token
+  const sockAuth = await authenticateRawToken(socketToken);
+  assert.equal(sockAuth.ok, true);
+  assert.equal(sockAuth.user.fullName, "Tên Mới Nhất");
+
+  // Full session token qua verifyToken phải nhận fullName/studentCode/majorGroup mới nhất
+  const fullToken = jwt.sign(
+    { id: 501, fullName: "Tên Cũ", email: "old@stu.ptit.edu.vn", role: "STUDENT", tokenVersion: 2, sessionId: "sess-501" },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" }
+  );
+  const req = { headers: { authorization: `Bearer ${fullToken}` } };
+  let fullNext = false;
+  await verifyToken(
+    req,
+    { status() { return this; }, json() { return this; }, clearCookie() {} },
+    () => { fullNext = true; }
+  );
+  assert.equal(fullNext, true);
+  assert.equal(req.user.fullName, "Tên Mới Nhất");
+  assert.equal(req.user.studentCode, "B22DCCN501");
+  assert.equal(req.user.majorGroup, "KY_THUAT");
 });

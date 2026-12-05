@@ -53,6 +53,19 @@ export const useExamStore = create(persist((set, get) => ({
         : {};
     const serverUnfocusedMs =
       Math.max(0, Number(examData.current_unfocused_seconds) || 0) * 1000;
+    const buildQuestionsSignature = (list) =>
+      (list || [])
+        .map((q) =>
+          [
+            Number(q.id),
+            q.option_a ?? "",
+            q.option_b ?? "",
+            q.option_c ?? "",
+            q.option_d ?? "",
+          ].join("\u001f")
+        )
+        .join("\u001e");
+
     const savedIds = (saved.questions || [])
       .map((q) => Number(q.id))
       .sort((a, b) => a - b)
@@ -61,6 +74,10 @@ export const useExamStore = create(persist((set, get) => ({
       .map((q) => Number(q.id))
       .sort((a, b) => a - b)
       .join(",");
+    const savedSignature = buildQuestionsSignature(saved.questions);
+    const incomingSignature = buildQuestionsSignature(examData.questions);
+    const sameBlueprintAndOptions =
+      savedSignature !== "" && savedSignature === incomingSignature;
     const sameAttemptStart =
       !hasServerStart ||
       !saved.startedAt ||
@@ -78,14 +95,19 @@ export const useExamStore = create(persist((set, get) => ({
       if (hasCloseAt && !hasServerRemaining) {
         effectiveDeadline = Math.min(effectiveDeadline, parsedCloseAt);
       }
-      const mergedAnswers = {
-        ...incomingDraftAnswers,
-        ...(saved.answers || {}),
-      };
+      const nextQuestions = sameBlueprintAndOptions
+        ? saved.questions
+        : examData.questions || [];
+      const mergedAnswers = sameBlueprintAndOptions
+        ? {
+            ...incomingDraftAnswers,
+            ...(saved.answers || {}),
+          }
+        : { ...incomingDraftAnswers };
       set({
         deadline: effectiveDeadline,
         activeExam: examData,
-        questions: saved.questions,
+        questions: nextQuestions,
         answers: mergedAnswers,
         startedAt: hasServerStart
           ? new Date(parsedServerStart).toISOString()

@@ -8,6 +8,7 @@ import {
 import {
   signAdminOtpChallengeToken,
   verifyAdminChallenge,
+  OTP_EXPIRE_MINUTES,
   OTP_COOLDOWN_SECONDS,
   ADMIN_CHALLENGE_EXPIRE_MINUTES,
 } from "../src/services/otpService.js";
@@ -92,15 +93,52 @@ test("generateAttemptBlueprint: chế độ ma trận động vẫn bốc ngẫu
   }
 });
 
-test("signAdminOtpChallengeToken có thời hạn 5 phút (> cooldown 60s) để Admin bấm Gửi lại OTP hợp lệ", () => {
+test("generateAttemptBlueprint: khi có danh sách exam_questions chỉ định, ưu tiên dùng đúng exam_questions thay vì bốc toàn ngân hàng", async () => {
+  let queriedWholeBank = false;
+  const fakeDb = {
+    async query() {
+      queriedWholeBank = true;
+      return [[{ id: 999, difficulty: "EASY" }]];
+    },
+  };
+
+  const manualQuestions = [
+    { id: 41, difficulty: "EASY", order_index: 1 },
+    { id: 42, difficulty: "MEDIUM", order_index: 2 },
+  ];
+
+  const bp = await generateAttemptBlueprint(
+    fakeDb,
+    {
+      subject_id: 1,
+      easy_count: 1,
+      medium_count: 1,
+      hard_count: 0,
+      shuffle_questions: 0,
+      shuffle_options: 0,
+    },
+    manualQuestions
+  );
+
+  assert.equal(queriedWholeBank, false);
+  assert.deepEqual(
+    bp.items.map((it) => it.questionId),
+    [41, 42]
+  );
+});
+
+test("signAdminOtpChallengeToken có thời hạn 10 phút (> OTP 5 phút và cooldown 60s) để Admin bấm Gửi lại OTP hợp lệ", () => {
   process.env.JWT_SECRET = process.env.JWT_SECRET || "unit_test_secret_key";
   const token = signAdminOtpChallengeToken({ id: 1, email: "admin@ptit.edu.vn" });
   const decoded = verifyAdminChallenge(token);
   assert.ok(decoded);
   assert.equal(decoded.purpose, "ADMIN_LOGIN_OTP");
-  assert.equal(ADMIN_CHALLENGE_EXPIRE_MINUTES, 5);
+  assert.equal(OTP_EXPIRE_MINUTES, 5);
+  assert.equal(OTP_COOLDOWN_SECONDS, 60);
+  assert.equal(ADMIN_CHALLENGE_EXPIRE_MINUTES, 10);
   const ttlSeconds = decoded.exp - decoded.iat;
-  assert.equal(ttlSeconds, 300);
+  assert.equal(ttlSeconds, 600);
+  assert.ok(ttlSeconds > OTP_EXPIRE_MINUTES * 60);
   assert.ok(ttlSeconds > OTP_COOLDOWN_SECONDS);
   assert.ok(jwt.decode(token));
 });

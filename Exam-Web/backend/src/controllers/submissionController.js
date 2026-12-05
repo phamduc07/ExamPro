@@ -416,17 +416,14 @@ export async function submitExam(req, res, next) {
     const elapsedSeconds = Math.max(0, Number(activeAttempt.elapsed_seconds) || 0);
 
     let effectiveAllowedSec = maxDurationSec;
+    let isPastCloseGrace = false;
     if (exam.close_at) {
       const closeAt = new Date(exam.close_at);
       const closeAtMs = closeAt.getTime();
       if (!Number.isNaN(closeAtMs)) {
         const hasValidServerStart =
           serverStarted !== null && !Number.isNaN(serverStarted.getTime());
-        if (
-          !hasValidServerStart ||
-          serverStarted > closeAt ||
-          Date.now() > closeAtMs + NETWORK_GRACE_SECONDS * 1000
-        ) {
+        if (!hasValidServerStart || serverStarted > closeAt) {
           await connection.rollback();
           return res.status(403).json({
             success: false,
@@ -436,7 +433,10 @@ export async function submitExam(req, res, next) {
         const closeLimitSec = Math.floor(
           (closeAtMs - serverStarted.getTime()) / 1000
         );
-        effectiveAllowedSec = Math.min(maxDurationSec, closeLimitSec);
+        effectiveAllowedSec = Math.min(maxDurationSec, Math.max(0, closeLimitSec));
+        if (Date.now() > closeAtMs + NETWORK_GRACE_SECONDS * 1000) {
+          isPastCloseGrace = true;
+        }
       }
     }
 
@@ -476,7 +476,10 @@ export async function submitExam(req, res, next) {
       ? new Set(activeBlueprint.items.map((it) => String(it.questionId)))
       : new Set(questions.map((q) => String(q.id)));
 
-    if (Object.keys(answers).some((id) => !questionIds.has(id))) {
+    if (
+      !isPastCloseGrace &&
+      Object.keys(answers).some((id) => !questionIds.has(id))
+    ) {
       await connection.rollback();
       return res.status(400).json({
         success: false,
@@ -488,7 +491,7 @@ export async function submitExam(req, res, next) {
 
     if (
       req.user.role === "STUDENT" &&
-      elapsedSeconds > effectiveAllowedSec + NETWORK_GRACE_SECONDS
+      (isPastCloseGrace || elapsedSeconds > effectiveAllowedSec + NETWORK_GRACE_SECONDS)
     ) {
       const savedDraftAnswers = sanitizeAnswersObject(
         activeAttempt.draft_answers_json,
@@ -537,8 +540,10 @@ export async function submitExam(req, res, next) {
       return res.status(400).json({
         success: false,
         isExpired: true,
-        message:
-          "Đã vượt quá thời gian làm bài cho phép (tối đa 15 giây trễ mạng). Hệ thống từ chối ghi đè thêm và đã tự động chốt điểm theo đáp án lưu gần nhất.",
+        autoSubmitted: true,
+        message: isPastCloseGrace
+          ? "Đề thi đã quá thời gian đóng đề (tối đa 15 giây trễ mạng). Hệ thống đã tự động chốt điểm theo bản nháp lưu trước thời điểm đóng đề."
+          : "Đã vượt quá thời gian làm bài cho phép (tối đa 15 giây trễ mạng). Hệ thống từ chối ghi đè thêm và đã tự động chốt điểm theo đáp án lưu gần nhất.",
         data: {
           submissionId: expiredInsert.insertId,
           score: draftScore,

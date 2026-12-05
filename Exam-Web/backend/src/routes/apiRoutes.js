@@ -65,6 +65,19 @@ import {
 
 const router = express.Router();
 
+const authIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 50,
+  keyGenerator: (req) => `auth_ip_${req.ip || "unknown"}`,
+  validate: false,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Địa chỉ IP của bạn đã gửi quá nhiều yêu cầu xác thực. Vui lòng thử lại sau 15 phút.",
+  },
+});
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
@@ -151,18 +164,18 @@ const examProgressLimiter = rateLimit({
   },
 });
 
-router.post("/auth/register/send-otp", authLimiter, sendRegisterOtp);
-router.post("/auth/send-otp", authLimiter, sendRegisterOtp);
-router.post("/auth/register", authLimiter, register);
-router.post("/auth/login", authLimiter, login);
-router.post("/auth/login/verify-otp", authLimiter, verifyAdminLoginOtp);
-router.post("/auth/login/resend-otp", authLimiter, resendAdminLoginOtp);
+router.post("/auth/register/send-otp", authIpLimiter, authLimiter, sendRegisterOtp);
+router.post("/auth/send-otp", authIpLimiter, authLimiter, sendRegisterOtp);
+router.post("/auth/register", authIpLimiter, authLimiter, register);
+router.post("/auth/login", authIpLimiter, authLimiter, login);
+router.post("/auth/login/verify-otp", authIpLimiter, authLimiter, verifyAdminLoginOtp);
+router.post("/auth/login/resend-otp", authIpLimiter, authLimiter, resendAdminLoginOtp);
 router.post("/auth/login/check-approval", approvalPollLimiter, checkAdminApprovalStatus);
-router.post("/auth/forgot-password", authLimiter, forgotPassword);
-router.post("/auth/reset-password", authLimiter, resetPassword);
+router.post("/auth/forgot-password", authIpLimiter, authLimiter, forgotPassword);
+router.post("/auth/reset-password", authIpLimiter, authLimiter, resetPassword);
 router.post("/auth/logout", verifyToken, logout);
 router.post("/auth/change-password", verifyToken, changePassword);
-router.post("/auth/force-change-password", authLimiter, forceChangePassword);
+router.post("/auth/force-change-password", authIpLimiter, authLimiter, forceChangePassword);
 router.get("/auth/students", verifyToken, requireRole("TEACHER"), getStudentsForAdmin);
 router.patch("/auth/unlock-user", verifyToken, requireRole("TEACHER"), unlockUser);
 router.get("/auth/admins", verifyToken, requireSuperAdmin, getAdmins);

@@ -290,11 +290,11 @@ test("submitExam: từ chối 403 ngay lập tức khi serverStarted > close_at 
   assert.match(res.state.body.message, /đã đóng/i);
 });
 
-test("submitExam: từ chối 403 ngay lập tức khi Date.now() > close_at + NETWORK_GRACE_SECONDS * 1000 (không tự chốt điểm nháp)", async (t) => {
+test("submitExam: tự động chấm điểm từ draft_answers_json và chốt COMPLETED khi Date.now() > close_at + 15s (với lượt bắt đầu trước close_at)", async (t) => {
   const nowMs = Date.now();
   const closeAt = new Date(nowMs - 20_000); // Đã quá close_at 20s (> 15s grace)
   const startedBeforeClose = new Date(nowMs - 300_000); // Bắt đầu hợp lệ trước khi đóng 5 phút
-  let rolledBack = false;
+  let committed = false;
 
   t.mock.method(pool, "query", async (sql) => {
     if (sql.includes("FROM exams")) {
@@ -316,10 +316,10 @@ test("submitExam: từ chối 403 ngay lập tức khi Date.now() > close_at + N
   const fakeConn = {
     async beginTransaction() {},
     async rollback() {
-      rolledBack = true;
+      assert.fail("Không được rollback khi tự động thu bài từ bản nháp hợp lệ");
     },
     async commit() {
-      assert.fail("Không được commit khi nộp quá close_at + 15s");
+      committed = true;
     },
     release() {},
     async query(sql) {
@@ -337,7 +337,16 @@ test("submitExam: từ chối 403 ngay lập tức khi Date.now() > close_at + N
           attempt_blueprint_json: null,
         }]];
       }
-      assert.fail(`Không được chấm điểm hoặc INSERT submissions khi quá hạn đóng đề: ${sql}`);
+      if (sql.includes("FROM exam_questions")) {
+        return [[{ id: 1, correct_answer: "A" }]];
+      }
+      if (sql.includes("INSERT INTO submissions")) {
+        return [{ insertId: 888 }];
+      }
+      if (sql.includes("UPDATE exam_attempts")) {
+        return [{ affectedRows: 1 }];
+      }
+      throw new Error(`Unexpected conn.query: ${sql}`);
     },
   };
   t.mock.method(pool, "getConnection", async () => fakeConn);
@@ -346,16 +355,74 @@ test("submitExam: từ chối 403 ngay lập tức khi Date.now() > close_at + N
   await submitExam(
     {
       user: { id: 99, role: "STUDENT", majorGroup: "KY_THUAT" },
-      body: { examId: 21, answers: { 1: "A" }, timeSpentSeconds: 280 },
+      body: { examId: 21, answers: { 1: "B" }, timeSpentSeconds: 280 },
     },
     res,
     (err) => assert.ifError(err)
   );
 
+  assert.equal(committed, true);
+  assert.equal(res.state.statusCode, 400);
+  assert.equal(res.state.body.isExpired, true);
+  assert.equal(res.state.body.autoSubmitted, true);
+  assert.equal(res.state.body.data.submissionId, 888);
+  assert.equal(res.state.body.data.score, 10);
+});
+
+test("recordViolationWithLog: xử lý idempotent khi gặp ER_DUP_ENTRY trên client_event_id", async (t) => {
+  let rolledBack = false;
+  const startedAt = new Date(Date.now() - 30_000);
+
+  const fakeConn = {
+    async beginTransaction() {},
+    async rollback() {
+      rolledBack = true;
+    },
+    async commit() {
+      assert.fail("Không được commit khi client_event_id bị trùng");
+    },
+    release() {},
+    async query(sql) {
+      if (sql.includes("FROM exams")) {
+        return [[{ id: 10, duration_minutes: 30, max_tab_switches: 3, anti_cheat: 1, close_at: null }]];
+      }
+      if (sql.includes("FROM exam_attempts")) {
+        return [[{
+          started_at: startedAt,
+          elapsed_seconds: 30,
+          status: "IN_PROGRESS",
+          is_suspended: 0,
+          suspend_reason: null,
+          tab_switch_count: 1,
+          unfocused_seconds: 5,
+          draft_answers_json: null,
+          attempt_blueprint_json: null,
+        }]];
+      }
+      if (sql.includes("FROM exam_violation_logs WHERE client_event_id")) {
+        return [[]];
+      }
+      if (sql.includes("INSERT INTO exam_violation_logs")) {
+        const dupErr = new Error("Duplicate entry");
+        dupErr.code = "ER_DUP_ENTRY";
+        throw dupErr;
+      }
+      throw new Error(`Unexpected SQL: ${sql}`);
+    },
+  };
+
+  t.mock.method(pool, "getConnection", async () => fakeConn);
+
+  const result = await recordViolationWithLog({
+    examId: 10,
+    userId: 99,
+    reason: "Rời tab",
+    clientEventId: "evt-duplicate-123",
+  });
+
   assert.equal(rolledBack, true);
-  assert.equal(res.state.statusCode, 403);
-  assert.equal(res.state.body.success, false);
-  assert.match(res.state.body.message, /đã đóng/i);
+  assert.equal(result.deduplicated, true);
+  assert.equal(result.tabSwitchCount, 1);
 });
 
 test("submitExam: cho phép nộp bài và chấm điểm bình thường khi bắt đầu trước close_at và nộp trong thời gian hợp lệ", async (t) => {

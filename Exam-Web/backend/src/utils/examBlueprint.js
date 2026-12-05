@@ -68,7 +68,7 @@ export async function generateAttemptBlueprint(dbClient, exam, fallbackLinkedQue
 
   let selectedQuestions = [];
 
-  if (expectedTotal === 0 && fallbackLinkedQuestions.length > 0) {
+  if (fallbackLinkedQuestions.length > 0) {
     selectedQuestions = [...fallbackLinkedQuestions].sort(
       (a, b) =>
         (Number(a.order_index) || 0) - (Number(b.order_index) || 0) ||

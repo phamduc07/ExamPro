@@ -66,7 +66,6 @@ export default function MainLayout() {
       await changePassword(currentPassword, newPassword);
       setShowChangePwdModal(false);
       setPwdForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
-      await logout();
       navigate("/login", {
         replace: true,
         state: {

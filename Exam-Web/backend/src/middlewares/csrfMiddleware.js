@@ -1,9 +1,13 @@
 const CSRF_PROTECTED_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-const DEFAULT_FRONTEND_ORIGINS = [
+const DEFAULT_PRODUCTION_ORIGINS = [
+  "https://ptit-exampro.vercel.app",
+];
+
+const DEFAULT_DEV_ORIGINS = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
-  "https://ptit-exampro.vercel.app",
+  ...DEFAULT_PRODUCTION_ORIGINS,
 ];
 
 export function normalizeOrigin(rawOrigin) {
@@ -25,9 +29,13 @@ export function buildAllowedOriginsSet(extraOrigins = []) {
     .map((url) => normalizeOrigin(url))
     .filter(Boolean);
 
-  const normalizedDefaults = DEFAULT_FRONTEND_ORIGINS.map((url) =>
-    normalizeOrigin(url)
-  ).filter(Boolean);
+  const defaultList =
+    process.env.NODE_ENV === "production"
+      ? DEFAULT_PRODUCTION_ORIGINS
+      : DEFAULT_DEV_ORIGINS;
+  const normalizedDefaults = defaultList
+    .map((url) => normalizeOrigin(url))
+    .filter(Boolean);
 
   const normalizedExtras = Array.from(extraOrigins || [])
     .map((url) => normalizeOrigin(url))
@@ -40,13 +48,15 @@ export function isTrustedFrontendOrigin(rawOrigin, allowedOriginsSet = null) {
   const normalized = normalizeOrigin(rawOrigin);
   if (!normalized) return false;
 
-  try {
-    const { hostname } = new URL(normalized);
-    if (hostname === "localhost" || hostname === "127.0.0.1") {
-      return true;
+  if (process.env.NODE_ENV !== "production") {
+    try {
+      const { hostname } = new URL(normalized);
+      if (hostname === "localhost" || hostname === "127.0.0.1") {
+        return true;
+      }
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
   }
 
   const origins = allowedOriginsSet || buildAllowedOriginsSet();
