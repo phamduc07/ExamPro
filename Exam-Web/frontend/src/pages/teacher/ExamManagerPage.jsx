@@ -565,11 +565,17 @@ export default function ExamManagerPage() {
     if (saving) return;
     setNotice({ type: "", text: "" });
 
+    if (!form.title.trim()) {
+      const msg = "⚠️ Vui lòng nhập Tiêu đề đề thi!";
+      setNotice({ type: "error", text: msg });
+      showToast(msg, "error");
+      return;
+    }
+
     if (!isLockedQuestions && form.questionIds.length === 0) {
-      setNotice({
-        type: "error",
-        text: "⚠️ Vui lòng tích chọn ít nhất 1 câu hỏi cho đề thi!",
-      });
+      const msg = "⚠️ Vui lòng tích chọn ít nhất 1 câu hỏi cho đề thi!";
+      setNotice({ type: "error", text: msg });
+      showToast(msg, "error");
       return;
     }
 
@@ -577,10 +583,9 @@ export default function ExamManagerPage() {
       isSessionLocked &&
       form.questionIds.length !== Number(sessionTemplateExam.question_count)
     ) {
-      setNotice({
-        type: "error",
-        text: `⚠️ Đợt thi "${form.examSession.trim()}" yêu cầu chọn đúng ${sessionTemplateExam.question_count} câu hỏi để đồng bộ với các ca trước (hiện đang chọn ${form.questionIds.length} câu).`,
-      });
+      const msg = `⚠️ Đợt thi "${form.examSession.trim()}" yêu cầu chọn đúng ${sessionTemplateExam.question_count} câu hỏi để đồng bộ với các ca trước (hiện đang chọn ${form.questionIds.length} câu).`;
+      setNotice({ type: "error", text: msg });
+      showToast(msg, "error");
       return;
     }
 
@@ -588,10 +593,9 @@ export default function ExamManagerPage() {
       form.maxAttempts !== null &&
       (form.maxAttempts === "" || Number(form.maxAttempts) < 0)
     ) {
-      setNotice({
-        type: "error",
-        text: "⚠️ Giới hạn số lượt thi phải là số nguyên không âm (0 hoặc tích chọn Không giới hạn).",
-      });
+      const msg = "⚠️ Giới hạn số lượt thi phải là số nguyên không âm (0 hoặc tích chọn Không giới hạn).";
+      setNotice({ type: "error", text: msg });
+      showToast(msg, "error");
       return;
     }
 
@@ -632,10 +636,12 @@ export default function ExamManagerPage() {
       setForm({ ...emptyExam, subjectId: subjects[0]?.id || "" });
       loadData();
     } catch (err) {
+      const msg = err.response?.data?.message || "Không thể lưu đề thi.";
       setNotice({
         type: "error",
-        text: err.response?.data?.message || "Không thể lưu đề thi.",
+        text: msg,
       });
+      showToast(msg, "error");
     } finally {
       setSaving(false);
     }
